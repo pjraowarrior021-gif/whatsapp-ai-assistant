@@ -2,15 +2,18 @@
  * WhatsApp AI Assistant - Zero-Downtime Failover Router
  * Cloudflare Worker for Active-Passive Cloud Hosting (₹0 Budget)
  *
- * Automatically routes incoming Meta WhatsApp webhooks to the Primary server (Render),
- * and transparently fails over to the Secondary Backup server (Koyeb) if the Primary
+ * Automatically routes incoming Meta WhatsApp webhooks to the Primary server (Railway),
+ * and transparently fails over to the Secondary Backup server (Render) if the Primary
  * times out or returns a 5xx error.
  */
 
 export default {
   async fetch(request, env, _ctx) {
-    const PRIMARY = (env.PRIMARY_URL || 'https://whatsapp-ai-primary.onrender.com').replace(/\/+$/, '');
-    const BACKUP = (env.BACKUP_URL || 'https://whatsapp-ai-backup.koyeb.app').replace(/\/+$/, '');
+    const PRIMARY = (env.PRIMARY_URL || 'https://whatsapp-ai-assistant-production-ab34.up.railway.app').replace(
+      /\/+$/,
+      ''
+    );
+    const BACKUP = (env.BACKUP_URL || 'https://whatsapp-ai-assistant-ci54.onrender.com').replace(/\/+$/, '');
     const TIMEOUT_MS = parseInt(env.TIMEOUT_MS || '4000', 10);
 
     const url = new URL(request.url);
@@ -40,6 +43,7 @@ export default {
 
     const headers = new Headers(request.headers);
     // Remove Cloudflare-specific or problematic hop-by-hop headers
+    headers.delete('host');
     headers.delete('cf-connecting-ip');
     headers.delete('cf-ipcountry');
     headers.delete('cf-ray');
