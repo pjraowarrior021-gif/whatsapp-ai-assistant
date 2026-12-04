@@ -18,7 +18,7 @@ Zero-cost, automatic active-passive failover router for your WhatsApp AI Assista
 3. Click **Edit code**, replace everything with the contents of `worker.js`, and click **Deploy**.
 4. Go to **Settings** → **Variables** and add:
    - `PRIMARY_URL`: Your Railway primary app URL (e.g. `https://whatsapp-ai-assistant-production-ab34.up.railway.app`)
-   - `BACKUP_URL`: Your Koyeb/Render backup app URL (e.g. `https://whatsapp-ai-backup.koyeb.app`)
+   - `BACKUP_URL`: Your Render backup app URL (e.g. `https://whatsapp-ai-assistant-ci54.onrender.com`)
    - `TIMEOUT_MS`: `4000`
 
 ### Option B: Using Wrangler CLI
