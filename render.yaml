@@ -2,6 +2,8 @@ services:
   - type: web
     name: whatsapp-ai-assistant
     runtime: docker
+    dockerfilePath: ./Dockerfile
+    branch: main
     plan: free
     region: singapore # singapore is ideal for low-latency routing to India / Asia
     healthCheckPath: /health
@@ -9,7 +11,7 @@ services:
       - key: NODE_ENV
         value: production
       - key: PORT
-        value: 3000
+        value: '3000'
       - key: LOG_FORMAT
         value: text
       - key: OPS_TOKEN
