@@ -11,6 +11,9 @@ import {
   cacheImageMediaId,
   inferAspectRatio,
   selectImageModel,
+  normalizeAspectRatio,
+  generateGeminiImageBuffer,
+  resetGeminiImageCooldown,
   isLosslessDocumentRequested,
   createDefaultState,
   resetImageLearner,
@@ -625,4 +628,73 @@ test('ImageGen 2026: expandVisualPrompt enriches brief prompts and infers aspect
   assert.ok(res.expandedPrompt.includes('cyberpunk city'));
   assert.ok(res.expandedPrompt.includes('professional studio lighting'));
   assert.ok(res.expandedPrompt.includes('8k resolution'));
+});
+
+test('ImageGen 2026: normalizeAspectRatio reduces dimensions cleanly to supported ratios', () => {
+  assert.strictEqual(normalizeAspectRatio(1280, 720), '16:9');
+  assert.strictEqual(normalizeAspectRatio(720, 1280), '9:16');
+  assert.strictEqual(normalizeAspectRatio(1024, 1024), '1:1');
+  assert.strictEqual(normalizeAspectRatio(768, 1024), '3:4');
+});
+
+test('ImageGen 2026: generateGeminiImageBuffer uses generateContent API with imageConfig and respects quota cooldown', async () => {
+  resetGeminiImageCooldown();
+  const sampleB64 = Buffer.from('fake_png_bytes').toString('base64');
+  let capturedParams = null;
+
+  const okClient = {
+    models: {
+      generateImages: async () => {
+        throw new Error('Deprecated generateImages should not be called for gemini-* models');
+      },
+      generateContent: async (params) => {
+        capturedParams = params;
+        return {
+          candidates: [
+            {
+              content: {
+                parts: [{ inlineData: { mimeType: 'image/png', data: sampleB64 } }],
+              },
+            },
+          ],
+        };
+      },
+    },
+  };
+
+  const success = await generateGeminiImageBuffer('minimalist emblem', {
+    model: 'gemini-3.1-flash-image',
+    aspect: '16:9',
+    client: okClient,
+  });
+
+  assert.ok(success.buffer);
+  assert.strictEqual(success.buffer.toString('utf8'), 'fake_png_bytes');
+  assert.strictEqual(capturedParams.model, 'gemini-3.1-flash-image');
+  assert.deepStrictEqual(capturedParams.config.responseModalities, ['TEXT', 'IMAGE']);
+  assert.strictEqual(capturedParams.config.imageConfig.aspectRatio, '16:9');
+
+  const quotaErrClient = {
+    models: {
+      generateContent: async () => {
+        throw new Error('429 RESOURCE_EXHAUSTED: free_tier requests limit: 0');
+      },
+    },
+  };
+
+  const limited = await generateGeminiImageBuffer('another emblem', {
+    model: 'gemini-3.1-flash-image',
+    aspect: '1:1',
+    client: quotaErrClient,
+  });
+  assert.strictEqual(limited.buffer, null);
+  assert.strictEqual(limited.skippedReason, 'quota_exhausted');
+
+  // Calling without injected override while cooldown is active skips API call gracefully
+  const skipped = await generateGeminiImageBuffer('cached cooldown skip', {
+    model: 'gemini-3.1-flash-image',
+    aspect: '1:1',
+  });
+  assert.strictEqual(skipped.buffer, null);
+  resetGeminiImageCooldown();
 });

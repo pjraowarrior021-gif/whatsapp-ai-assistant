@@ -28,6 +28,157 @@ import {
 
 export const PHOTOREALISTIC_MODIFIERS = 'sharp focus, 8k resolution, crisp glass reflections, distinct textures';
 
+const SUPPORTED_GEMINI_ASPECT_RATIOS = new Set([
+  '1:1',
+  '1:4',
+  '4:1',
+  '1:8',
+  '8:1',
+  '2:3',
+  '3:2',
+  '3:4',
+  '4:3',
+  '4:5',
+  '5:4',
+  '9:16',
+  '16:9',
+  '21:9',
+]);
+
+let geminiImageCooldownUntil = 0;
+
+/**
+ * Resets the Gemini native image generation cooldown (for tests or manual recovery).
+ */
+export function resetGeminiImageCooldown() {
+  geminiImageCooldownUntil = 0;
+}
+
+/**
+ * Normalizes width and height into a simplified Gemini-supported aspect ratio string.
+ * @param {number} width
+ * @param {number} height
+ * @param {string} [fallback='1:1']
+ * @returns {string}
+ */
+export function normalizeAspectRatio(width, height, fallback = '1:1') {
+  const w = Number(width);
+  const h = Number(height);
+  if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) {
+    return fallback;
+  }
+  const gcd = (a, b) => (b === 0 ? a : gcd(b, a % b));
+  const d = gcd(Math.round(w), Math.round(h));
+  const reduced = `${Math.round(w) / d}:${Math.round(h) / d}`;
+  if (SUPPORTED_GEMINI_ASPECT_RATIOS.has(reduced)) {
+    return reduced;
+  }
+  const targetRatio = w / h;
+  let best = fallback;
+  let bestDiff = Infinity;
+  for (const candidate of SUPPORTED_GEMINI_ASPECT_RATIOS) {
+    const [cw, ch] = candidate.split(':').map(Number);
+    const diff = Math.abs(targetRatio - cw / ch);
+    if (diff < bestDiff) {
+      bestDiff = diff;
+      best = candidate;
+    }
+  }
+  return best;
+}
+
+/**
+ * Generates an image buffer using Gemini Developer API (`generateContent`) for `gemini-*` models,
+ * or Vertex AI (`generateImages`) strictly when `imagen-*` models are used on Vertex AI.
+ * Avoids invoking deprecated Vertex-only `generateImages` on AI Studio API keys.
+ *
+ * @param {string} prompt
+ * @param {{ model: string, aspect?: string, client?: object }} options
+ * @returns {Promise<{ buffer: Buffer|null, skippedReason?: string }>}
+ */
+export async function generateGeminiImageBuffer(prompt, { model, aspect = '1:1', client = null } = {}) {
+  const targetModel = String(model || '').trim();
+  const isGeminiModel = targetModel.startsWith('gemini-');
+  const isImagenModel = targetModel.startsWith('imagen-');
+
+  if ((!isGeminiModel && !isImagenModel) || (!client && !config.GEMINI_API_KEY)) {
+    return { buffer: null, skippedReason: 'not_gemini_model' };
+  }
+
+  if (!client && Date.now() < geminiImageCooldownUntil) {
+    privacyLog('debug', 'GEMINI_IMAGE_GEN_COOLDOWN_SKIP', {
+      model: targetModel,
+      retryInSec: Math.ceil((geminiImageCooldownUntil - Date.now()) / 1000),
+    });
+    return { buffer: null, skippedReason: 'quota_cooldown' };
+  }
+
+  const activeClient = client || getGeminiClient();
+  const safeAspect = SUPPORTED_GEMINI_ASPECT_RATIOS.has(aspect) ? aspect : '1:1';
+
+  try {
+    let b64 = null;
+
+    if (isImagenModel) {
+      if (!process.env.GOOGLE_GENAI_USE_VERTEXAI) {
+        return { buffer: null, skippedReason: 'imagen_requires_vertex' };
+      }
+      const imagenRes = await activeClient.models.generateImages({
+        model: targetModel,
+        prompt,
+        config: {
+          numberOfImages: 1,
+          aspectRatio: safeAspect,
+        },
+      });
+      b64 = imagenRes?.generatedImages?.[0]?.image?.imageBytes || null;
+    } else {
+      const geminiRes = await activeClient.models.generateContent({
+        model: targetModel,
+        contents: prompt,
+        config: {
+          responseModalities: ['TEXT', 'IMAGE'],
+          imageConfig: {
+            aspectRatio: safeAspect,
+          },
+        },
+      });
+      const inlinePart = geminiRes?.candidates?.[0]?.content?.parts?.find((part) => part?.inlineData?.data);
+      b64 = inlinePart?.inlineData?.data || geminiRes?.data || null;
+    }
+
+    if (!b64) {
+      return { buffer: null, skippedReason: 'empty_image_response' };
+    }
+
+    const buffer = Buffer.from(b64, 'base64');
+    privacyLog('info', 'GEMINI_IMAGE_GENERATED', {
+      model: targetModel,
+      aspect: safeAspect,
+      bytes: buffer.length,
+    });
+    return { buffer };
+  } catch (geminiErr) {
+    const errMsg = String(geminiErr?.message || '');
+    const isZeroQuota =
+      (errMsg.includes('429') || errMsg.includes('RESOURCE_EXHAUSTED')) &&
+      (errMsg.includes('limit: 0') || errMsg.includes('free_tier'));
+    if (isZeroQuota) {
+      geminiImageCooldownUntil = Date.now() + 60 * 60 * 1000;
+      privacyLog('warn', 'GEMINI_IMAGE_GEN_QUOTA_COOLDOWN', {
+        model: targetModel,
+        cooldownMinutes: 60,
+      });
+    } else {
+      privacyLog('warn', 'GEMINI_IMAGE_GEN_FALLBACK_TO_POLLINATIONS', {
+        error: errMsg,
+        model: targetModel,
+      });
+    }
+    return { buffer: null, skippedReason: isZeroQuota ? 'quota_exhausted' : 'error' };
+  }
+}
+
 export {
   loadImageLearnerState,
   getImageLearnerState,
@@ -515,7 +666,9 @@ export async function generateCleanImage(rawPrompt, userOptions = {}) {
     anonId,
   };
 
-  const aspect = parsed.hasExplicitAspect ? `${options.width}:${options.height}` : inferAspectRatio(rawPrompt);
+  const aspect = parsed.hasExplicitAspect
+    ? normalizeAspectRatio(options.width, options.height, inferAspectRatio(rawPrompt))
+    : inferAspectRatio(rawPrompt);
   const cacheKey = computeImageCacheKey(parsed.prompt || rawPrompt, effectiveModel, aspect);
 
   // Return cached WhatsApp media_id if available (zero re-generation & zero upload cost)
@@ -616,32 +769,18 @@ export async function generateCleanImage(rawPrompt, userOptions = {}) {
 
     if (options.mockBuffer) {
       rawBuffer = options.mockBuffer;
-    } else if (effectiveModel.startsWith('gemini-') && config.GEMINI_API_KEY) {
-      try {
-        const client = getGeminiClient();
-        const geminiRes = await client.models.generateImages({
-          model: effectiveModel,
-          prompt: finalPrompt,
-          config: {
-            numberOfImages: 1,
-            aspectRatio: aspect,
-          },
-        });
-        const b64 = geminiRes?.generatedImages?.[0]?.image?.imageBytes;
-        if (b64) {
-          rawBuffer = Buffer.from(b64, 'base64');
-          isGeminiSource = true;
-          privacyLog('info', 'GEMINI_IMAGE_GENERATED', {
-            model: effectiveModel,
-            aspect,
-            bytes: rawBuffer.length,
-          });
-        }
-      } catch (geminiErr) {
-        privacyLog('warn', 'GEMINI_IMAGE_GEN_FALLBACK_TO_POLLINATIONS', {
-          error: geminiErr.message,
-          model: effectiveModel,
-        });
+    } else if (
+      (effectiveModel.startsWith('gemini-') || effectiveModel.startsWith('imagen-')) &&
+      config.GEMINI_API_KEY
+    ) {
+      const geminiResult = await generateGeminiImageBuffer(finalPrompt, {
+        model: effectiveModel,
+        aspect,
+        client: userOptions.geminiClient || null,
+      });
+      if (geminiResult.buffer) {
+        rawBuffer = geminiResult.buffer;
+        isGeminiSource = true;
       }
     }
 

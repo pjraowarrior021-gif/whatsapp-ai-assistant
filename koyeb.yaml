@@ -11,6 +11,15 @@ services:
     regions:
       - sin
     instance_type: nano
+    env:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: '3000'
+      - key: STATE_BACKEND
+        value: memory
+      - key: LOG_FORMAT
+        value: text
     ports:
       - port: 3000
         path: /

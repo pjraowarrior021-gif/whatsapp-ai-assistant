@@ -85,13 +85,9 @@ export default {
       // Primary timed out or encountered network error: continue to backup
     }
 
-    // 2. Failover to Secondary Backup Server (Koyeb)
+    // 2. Failover to Secondary Backup Server (Koyeb / Render)
     try {
-      const backupResponse = await fetch(backupTarget, {
-        method: request.method,
-        headers,
-        body: requestBody,
-      });
+      const backupResponse = await executeFetch(backupTarget);
 
       const backupHeaders = new Headers(backupResponse.headers);
       backupHeaders.set('x-handled-by', 'secondary-backup');

@@ -52,6 +52,14 @@ services:
         value: alibaba/wan-2.2-fast
       - key: STATE_BACKEND
         value: memory
+      - key: REMINDERS_PERSIST
+        value: 'false'
+      - key: GROUP_ADMIN_ENABLED
+        value: 'true'
+      - key: IMAGE_MODEL_FAST
+        value: gemini-3.1-flash-image
+      - key: IMAGE_MODEL_PRO
+        value: gemini-3-pro-image
       - key: SESSION_TIMEOUT_MINUTES
         value: '15'
       - key: MAX_CONTEXT_TURNS

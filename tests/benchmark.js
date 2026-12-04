@@ -803,6 +803,9 @@ async function runAllBenchmarks() {
   await new Promise((resolve) => setTimeout(resolve, 300));
 
   try {
+    const opsToken = config.OPS_TOKEN || process.env.OPS_TOKEN || '';
+    const opsHeaders = opsToken ? { Authorization: `Bearer ${opsToken}` } : {};
+
     await benchmark('GET /health Endpoint Latency', 'HTTP Endpoints', async () => {
       const res = await fetch(`http://127.0.0.1:${serverPort}/health`);
       if (res.status !== 200) throw new Error(`Status ${res.status}`);
@@ -811,7 +814,7 @@ async function runAllBenchmarks() {
     });
 
     await benchmark('GET /diagnostic Endpoint (Masked Secrets)', 'HTTP Endpoints', async () => {
-      const res = await fetch(`http://127.0.0.1:${serverPort}/diagnostic`);
+      const res = await fetch(`http://127.0.0.1:${serverPort}/diagnostic`, { headers: opsHeaders });
       if (res.status !== 200) throw new Error(`Status ${res.status}`);
       const data = await res.json();
       if (!data.config.gemini.apiKeyMasked.includes('***')) throw new Error('Secret unmasked');
@@ -819,18 +822,14 @@ async function runAllBenchmarks() {
     });
 
     await benchmark('GET /metrics Prometheus Exposition', 'HTTP Endpoints', async () => {
-      const res = await fetch(`http://127.0.0.1:${serverPort}/metrics`);
+      const res = await fetch(`http://127.0.0.1:${serverPort}/metrics`, { headers: opsHeaders });
       if (res.status !== 200) throw new Error(`Status ${res.status}`);
       const text = await res.text();
       return { info: `Prometheus text payload: ${text.length} bytes` };
     });
 
     await benchmark('GET /admin Dashboard Latency (Token-Gated)', 'HTTP Endpoints', async () => {
-      const token = config.METRICS_AUTH_TOKEN || '';
-      const url = token
-        ? `http://127.0.0.1:${serverPort}/admin?token=${encodeURIComponent(token)}`
-        : `http://127.0.0.1:${serverPort}/admin`;
-      const res = await fetch(url);
+      const res = await fetch(`http://127.0.0.1:${serverPort}/admin`, { headers: opsHeaders });
       if (res.status !== 200) throw new Error(`Admin returned status ${res.status}`);
       const html = await res.text();
       if (!html.includes('Operational Admin Dashboard')) throw new Error('Admin HTML response missing heading');
@@ -884,6 +883,7 @@ async function runAllBenchmarks() {
       return { info: 'Immediate 200 EVENT_RECEIVED returned; dispatched async processing' };
     });
   } finally {
+    server.closeAllConnections?.();
     server.close();
   }
 
@@ -1014,8 +1014,10 @@ export async function runSelfBenchmark({ rollbackOnRegression = true, maxRegress
 }
 
 if (process.argv[1] && process.argv[1].endsWith('benchmark.js')) {
-  runAllBenchmarks().catch((err) => {
-    console.error('Benchmark runner error:', err);
-    process.exit(1);
-  });
+  runAllBenchmarks()
+    .then(() => process.exit(0))
+    .catch((err) => {
+      console.error('Benchmark runner error:', err);
+      process.exit(1);
+    });
 }

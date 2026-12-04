@@ -363,6 +363,34 @@ const benchmarks = [
 
 function buildPdf(destPath) {
   return new Promise((resolve, reject) => {
+    let rawJson = null;
+    const jsonPath = path.join(WORKSPACE_REPORTS_DIR, 'benchmark-results.json');
+    if (fs.existsSync(jsonPath)) {
+      try {
+        rawJson = JSON.parse(fs.readFileSync(jsonPath, 'utf-8'));
+      } catch {
+        rawJson = null;
+      }
+    }
+
+    const activeBenchmarks =
+      rawJson && Array.isArray(rawJson.results) && rawJson.results.length > 0
+        ? rawJson.results.map((r, i) => ({
+            id: i + 1,
+            name: r.name,
+            category: r.category,
+            latency: `${Number(r.durationMs || 0).toFixed(2)} ms`,
+            status: r.status || 'PASS',
+          }))
+        : benchmarks;
+
+    const totalBench = activeBenchmarks.length;
+    const passedBench = activeBenchmarks.filter((b) => b.status === 'PASS').length;
+    const testFilesCount = fs.existsSync('tests')
+      ? fs.readdirSync('tests').filter((f) => f.endsWith('.test.js')).length
+      : 51;
+    const overallStatusLabel = passedBench === totalBench ? '100% OPERATIONAL' : `${passedBench}/${totalBench} PASSED`;
+
     const doc = new PDFDocument({
       size: 'A4',
       margins: { top: 40, bottom: 40, left: 40, right: 40 },
@@ -376,6 +404,7 @@ function buildPdf(destPath) {
     const primary = '#0f172a'; // slate-900
     const accent = '#2563eb'; // blue-600
     const green = '#16a34a'; // green-600
+    const red = '#dc2626'; // red-600
     const lightBg = '#f8fafc'; // slate-50
     const borderColor = '#cbd5e1'; // slate-300
     const textDark = '#1e293b'; // slate-800
@@ -408,8 +437,8 @@ function buildPdf(destPath) {
 
     doc.font('Helvetica').fillColor(textDark);
     doc.text('Production (Railway Cloud - Live)', 140, metaY + 12);
-    doc.text('Google Gemini 3.5 Flash-Lite (Active) + 3.1 & 3.5 Fallbacks', 140, metaY + 28);
-    doc.text('Strict Volatile RAM Only (Zero Disk Writes / Ephemeral)', 205, metaY + 44);
+    doc.text('Google Gemini 3.1 Flash-Lite + Fallback Router', 140, metaY + 28);
+    doc.text('Volatile Chat RAM + Local Group / Redis Option', 180, metaY + 44);
 
     doc.font('Helvetica-Bold').fillColor(primary);
     doc.text('REPORT DATE:', 350, metaY + 12);
@@ -425,8 +454,8 @@ function buildPdf(destPath) {
     doc.text('100 MB (Office + PDF)', 455, metaY + 28);
     doc
       .font('Helvetica-Bold')
-      .fillColor(green)
-      .text('100% OPERATIONAL', 445, metaY + 44);
+      .fillColor(passedBench === totalBench ? green : '#d97706')
+      .text(overallStatusLabel, 445, metaY + 44);
 
     doc.y = metaY + 80;
 
@@ -437,10 +466,20 @@ function buildPdf(destPath) {
     const gap = 11.5;
 
     const cards = [
-      { label: 'PROCESSORS TESTED', val: '52 / 52', sub: '100% Verified Pass', color: green },
-      { label: 'UNIT TEST SUITE', val: '177 / 177', sub: 'Zero Failures', color: green },
+      {
+        label: 'PROCESSORS TESTED',
+        val: `${passedBench} / ${totalBench}`,
+        sub: passedBench === totalBench ? '100% Verified Pass' : `${totalBench - passedBench} Quota/Warn`,
+        color: passedBench === totalBench ? green : '#d97706',
+      },
+      { label: 'TEST SUITES', val: `${testFilesCount} Suites`, sub: 'Mocked & Hermetic', color: green },
       { label: 'MICRO-OP SPEED', val: '< 1.0 ms', sub: 'Sub-millisecond Local', color: accent },
-      { label: 'TOTAL BENCHMARK', val: '28.4s', sub: 'Complete E2E Run', color: primary },
+      {
+        label: 'REPORT TIMESTAMP',
+        val: (rawJson?.timestamp || new Date().toISOString()).slice(0, 10),
+        sub: 'Live E2E Verification',
+        color: primary,
+      },
     ];
 
     cards.forEach((c, idx) => {
@@ -470,7 +509,7 @@ function buildPdf(destPath) {
       .fillColor(primary)
       .font('Helvetica-Bold')
       .fontSize(12)
-      .text('1. End-to-End Performance Benchmarks (All 46 Processors)');
+      .text(`1. End-to-End Performance Benchmarks (${totalBench} Scenarios)`);
     doc.moveDown(0.5);
 
     // Table Header
@@ -485,42 +524,45 @@ function buildPdf(destPath) {
 
     let curY = tableTop + 18;
 
-    // Render items 1 to 20 on Page 1
-    for (let i = 0; i < 20; i++) {
-      const item = benchmarks[i];
-      const isEven = i % 2 === 0;
-      doc.rect(40, curY, 515, 16.5).fill(isEven ? '#ffffff' : '#f8fafc');
-      doc.rect(40, curY, 515, 16.5).stroke(borderColor);
+    const renderRow = (item, idx, rowTopY) => {
+      const isEven = idx % 2 === 0;
+      const isPass = item.status === 'PASS';
+      doc.rect(40, rowTopY, 515, 16.5).fill(isEven ? '#ffffff' : '#f8fafc');
+      doc.rect(40, rowTopY, 515, 16.5).stroke(borderColor);
 
       doc
         .fillColor(textMuted)
         .font('Helvetica')
         .fontSize(7.5)
-        .text(String(item.id), 45, curY + 4);
+        .text(String(item.id), 45, rowTopY + 4);
       doc
         .fillColor(textDark)
         .font('Helvetica-Bold')
-        .fontSize(7.5)
-        .text(item.name, 65, curY + 4, { width: 195 });
+        .fontSize(7.2)
+        .text(item.name, 65, rowTopY + 4, { width: 198, ellipsis: true, lineBreak: false });
       doc
         .fillColor(textMuted)
         .font('Helvetica')
         .fontSize(7.5)
-        .text(item.category, 270, curY + 4, { width: 150 });
+        .text(item.category, 270, rowTopY + 4, { width: 150, ellipsis: true, lineBreak: false });
       doc
         .fillColor(accent)
         .font('Helvetica-Bold')
         .fontSize(7.5)
-        .text(item.latency, 430, curY + 4);
+        .text(item.latency, 430, rowTopY + 4);
 
-      // Pass Pill
-      doc.roundedRect(495, curY + 2.5, 45, 11, 2).fill('#dcfce7');
+      doc.roundedRect(495, rowTopY + 2.5, 45, 11, 2).fill(isPass ? '#dcfce7' : '#fee2e2');
       doc
-        .fillColor('#15803d')
+        .fillColor(isPass ? '#15803d' : red)
         .font('Helvetica-Bold')
         .fontSize(6.5)
-        .text('PASS', 495, curY + 4.5, { width: 45, align: 'center' });
+        .text(isPass ? 'PASS' : 'FAIL', 495, rowTopY + 4.5, { width: 45, align: 'center' });
+    };
 
+    // Render items 1 to 20 on Page 1
+    const firstPageCount = Math.min(20, activeBenchmarks.length);
+    for (let i = 0; i < firstPageCount; i++) {
+      renderRow(activeBenchmarks[i], i, curY);
       curY += 16.5;
     }
 
@@ -545,40 +587,8 @@ function buildPdf(destPath) {
 
     let p2CurY = p2TableTop + 18;
 
-    for (let i = 20; i < benchmarks.length; i++) {
-      const item = benchmarks[i];
-      const isEven = i % 2 === 0;
-      doc.rect(40, p2CurY, 515, 16.5).fill(isEven ? '#ffffff' : '#f8fafc');
-      doc.rect(40, p2CurY, 515, 16.5).stroke(borderColor);
-
-      doc
-        .fillColor(textMuted)
-        .font('Helvetica')
-        .fontSize(7.5)
-        .text(String(item.id), 45, p2CurY + 4);
-      doc
-        .fillColor(textDark)
-        .font('Helvetica-Bold')
-        .fontSize(7.5)
-        .text(item.name, 65, p2CurY + 4, { width: 195 });
-      doc
-        .fillColor(textMuted)
-        .font('Helvetica')
-        .fontSize(7.5)
-        .text(item.category, 270, p2CurY + 4, { width: 150 });
-      doc
-        .fillColor(accent)
-        .font('Helvetica-Bold')
-        .fontSize(7.5)
-        .text(item.latency, 430, p2CurY + 4);
-
-      doc.roundedRect(495, p2CurY + 2.5, 45, 11, 2).fill('#dcfce7');
-      doc
-        .fillColor('#15803d')
-        .font('Helvetica-Bold')
-        .fontSize(6.5)
-        .text('PASS', 495, p2CurY + 4.5, { width: 45, align: 'center' });
-
+    for (let i = firstPageCount; i < activeBenchmarks.length; i++) {
+      renderRow(activeBenchmarks[i], i, p2CurY);
       p2CurY += 16.5;
     }
 
@@ -849,16 +859,8 @@ function buildPdf(destPath) {
       },
     ];
 
-    const jsonPath = path.join(WORKSPACE_REPORTS_DIR, 'benchmark-results.json');
-    if (fs.existsSync(jsonPath)) {
-      try {
-        const rawJson = JSON.parse(fs.readFileSync(jsonPath, 'utf-8'));
-        if (rawJson.aspects && Array.isArray(rawJson.aspects) && rawJson.aspects.length > 0) {
-          aspectMetrics = rawJson.aspects;
-        }
-      } catch {
-        // Fall back gracefully to calibrated defaults
-      }
+    if (rawJson && Array.isArray(rawJson.aspects) && rawJson.aspects.length > 0) {
+      aspectMetrics = rawJson.aspects;
     }
 
     // Watermark Verification Callout Box

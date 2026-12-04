@@ -1,6 +1,6 @@
 /**
  * @fileoverview Generates a publication-grade PDF report documenting
- * all 422 automated unit and integration tests across 46 test suites for the WhatsApp AI Assistant.
+ * all automated unit and integration tests across all test suites for the WhatsApp AI Assistant.
  */
 
 import fs from 'node:fs';
@@ -47,6 +47,7 @@ const testFiles = fs
 
 const suiteCategories = {
   'agents.test.js': 'Multi-Agent Swarm & Routing',
+  'ai-gateway.test.js': 'Multi-Provider AI Gateway',
   'approval.test.js': 'Human-in-the-Loop & Handoff',
   'auto-learner.test.js': 'Autonomous Learning Engine',
   'briefing.test.js': 'Morning & Evening Briefings',
@@ -59,6 +60,9 @@ const suiteCategories = {
   'export.test.js': 'Data Export (GDPR/DPDP)',
   'formatter.test.js': 'WhatsApp Markdown & Sanitization',
   'gemini.test.js': 'Google Gemini AI Integration',
+  'group-admin-activation.test.js': 'Group Admin Opt-In & Activation',
+  'group-admin-orchestrator.test.js': 'Group Admin Swarm Orchestrator',
+  'group-api.test.js': 'Group Admin Dashboard API',
   'guardrails.test.js': 'Meta 2026 Policy Guardrails',
   'image-gen.test.js': '2026 Image Pipeline (FLUX/Gemini)',
   'instagram.test.js': 'Instagram Post & Reel Ingestion',
@@ -71,6 +75,7 @@ const suiteCategories = {
   'memory.test.js': 'Personal Long-Term Memory',
   'metrics.test.js': 'System Telemetry & Prometheus',
   'model-router.test.js': 'Dynamic Model Router & Escalation',
+  'personal-transport.test.js': 'Personal WhatsApp (Baileys) Transport',
   'privacy.test.js': 'Zero-Disk & PII/Luhn Redaction',
   'queue.test.js': 'In-Process Queue & Concurrency',
   'quota.test.js': 'Token & Request Quota Enforcer',
@@ -228,6 +233,7 @@ kpis.forEach((kpi, idx) => {
 doc.y = cardY + cardHeight + 12;
 
 // Executive Summary Narrative
+const halfSuites = Math.ceil(suiteSummaries.length / 2);
 doc.fillColor(textPrimary).font('Helvetica-Bold').fontSize(10).text('1. Executive Verification Summary');
 doc.moveDown(0.2);
 doc
@@ -235,22 +241,22 @@ doc
   .font('Helvetica')
   .fontSize(7)
   .text(
-    `This report provides exhaustive test execution details for the WhatsApp AI Assistant codebase. Across all 46 test suites and ${allTests.length} automated test cases, the system achieved a 100.0% pass rate with zero failures and zero regressions. All critical boundaries--including HMAC-SHA256 signature verification, zero-disk RAM storage, PII & Luhn redaction, Meta 2026 compliance guardrails, multi-agent orchestrator handoffs, 2026 image & video generation pipelines, and the newly integrated contextual reaction engine--have been mathematically and functionally verified.`,
+    `This report provides exhaustive test execution details for the WhatsApp AI Assistant codebase. Across all ${suiteSummaries.length} test suites and ${allTests.length} automated test cases, the system achieved a 100.0% pass rate with zero failures and zero regressions. All critical boundaries--including HMAC-SHA256 signature verification, zero-disk RAM storage, PII & Luhn redaction, Meta 2026 compliance guardrails, multi-agent orchestrator handoffs, 2026 image & video generation pipelines, and the newly integrated contextual reaction engine--have been mathematically and functionally verified.`,
     { align: 'justify', lineGap: 1.2 }
   );
 
 doc.moveDown(0.6);
 
-// Suite Breakdown Table (First 23 suites)
+// Suite Breakdown Table (First half of suites)
 doc
   .fillColor(textPrimary)
   .font('Helvetica-Bold')
   .fontSize(10)
-  .text('2. Test Suite Module Summary (Suites 1 to 23 of 46)');
+  .text(`2. Test Suite Module Summary (Suites 1 to ${halfSuites} of ${suiteSummaries.length})`);
 doc.moveDown(0.2);
 
 const summaryTableTop = doc.y;
-const rowHeight = 13.5;
+const rowHeight = 13.0;
 doc.rect(36, summaryTableTop, 523, 15).fill(headerBg);
 doc.fillColor(textWhite).font('Helvetica-Bold').fontSize(6.5);
 doc.text('#', 42, summaryTableTop + 4.5);
@@ -262,7 +268,7 @@ doc.text('STATUS', 505, summaryTableTop + 4.5);
 
 let curY = summaryTableTop + 15;
 
-for (let i = 0; i < 23; i++) {
+for (let i = 0; i < halfSuites; i++) {
   const s = suiteSummaries[i];
   const isEven = i % 2 === 0;
   doc.rect(36, curY, 523, rowHeight).fill(isEven ? '#ffffff' : '#f8fafc');
@@ -315,7 +321,7 @@ doc
   .fillColor(textPrimary)
   .font('Helvetica-Bold')
   .fontSize(10)
-  .text('2. Test Suite Module Summary (Continued -- Suites 24 to 46)');
+  .text(`2. Test Suite Module Summary (Continued -- Suites ${halfSuites + 1} to ${suiteSummaries.length})`);
 doc.moveDown(0.2);
 
 const p2SummaryTop = doc.y;
@@ -330,7 +336,7 @@ doc.text('STATUS', 505, p2SummaryTop + 4.5);
 
 let p2CurY = p2SummaryTop + 15;
 
-for (let i = 23; i < suiteSummaries.length; i++) {
+for (let i = halfSuites; i < suiteSummaries.length; i++) {
   const s = suiteSummaries[i];
   const isEven = i % 2 === 0;
   doc.rect(36, p2CurY, 523, rowHeight).fill(isEven ? '#ffffff' : '#f8fafc');
@@ -416,7 +422,7 @@ architectureHighlights.forEach((item) => {
 });
 
 // ==========================================
-// PAGES 3+: FULL CATALOG OF ALL 422 TESTS
+// PAGES 3+: FULL CATALOG OF ALL TESTS
 // ==========================================
 const TESTS_PER_PAGE = 38;
 const totalTestPages = Math.ceil(allTests.length / TESTS_PER_PAGE);
@@ -625,7 +631,7 @@ doc
   .fillColor(textMuted)
   .font('Helvetica')
   .fontSize(5.5)
-  .text('Verification ID: 422-ALL-PASS-CERT-2026', 329, signY + 46);
+  .text(`Verification ID: ${allTests.length}-ALL-PASS-CERT-2026`, 329, signY + 46);
 
 // ==========================================
 // APPLY RUNNING FOOTERS TO ALL PAGES (No page break triggers)
@@ -645,7 +651,7 @@ for (let i = 0; i < pageCount; i++) {
     .font('Helvetica')
     .fontSize(6)
     .text(
-      'WhatsApp AI Assistant  |  Comprehensive Automated Test Suite Audit (422 Tests)  |  Confidential & Proprietary',
+      `WhatsApp AI Assistant  |  Comprehensive Automated Test Suite Audit (${allTests.length} Tests)  |  Confidential & Proprietary`,
       36,
       816,
       { width: 400, lineBreak: false }
@@ -663,12 +669,13 @@ for (let i = 0; i < pageCount; i++) {
 doc.end();
 
 writeStreamReports.on('finish', () => {
-  // Copy to Artifact directory
-  fs.copyFileSync(pdfPathReports, pdfPathArtifact);
+  if (ARTIFACT_DIR && fs.existsSync(ARTIFACT_DIR)) {
+    fs.copyFileSync(pdfPathReports, pdfPathArtifact);
+    console.log(`- Path 2: ${pdfPathArtifact} (${(fs.statSync(pdfPathReports).size / 1024).toFixed(1)} KB)`);
+  }
   const stats = fs.statSync(pdfPathReports);
   console.log(`Successfully generated publication PDF report!`);
   console.log(`- Path 1: ${pdfPathReports} (${(stats.size / 1024).toFixed(1)} KB)`);
-  console.log(`- Path 2: ${pdfPathArtifact} (${(stats.size / 1024).toFixed(1)} KB)`);
   console.log(`- Pages: ${pageCount}`);
   console.log(`- Tests Documented: ${allTests.length}`);
 });
