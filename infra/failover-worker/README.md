@@ -5,9 +5,9 @@ Zero-cost, automatic active-passive failover router for your WhatsApp AI Assista
 ## How it works
 
 1. All Meta WhatsApp Webhooks arrive at `https://whatsapp-failover-router.<subdomain>.workers.dev/webhook`.
-2. The Worker forwards the request to your **Primary** server (`Railway`: `https://whatsapp-ai-assistant-production-ab34.up.railway.app`).
-3. If Primary succeeds within 4 seconds, the response returns immediately with `x-handled-by: primary`.
-4. If Primary times out, sleeps, or returns a 5xx error, the Worker automatically retries (with timeout protection) on the **Secondary Backup** server (`Koyeb` or `Render`) with `x-handled-by: secondary-backup`.
+2. The Worker forwards the request to your **Primary** server (`Render`: `https://whatsapp-ai-assistant-ci54.onrender.com`).
+3. If Primary succeeds within 18 seconds (allowing for free-tier cold starts), the response returns immediately with `x-handled-by: primary`.
+4. If Primary times out, sleeps, returns a 5xx error, or returns a platform 404 on `/health` or `/webhook`, the Worker automatically retries (with timeout protection) on the **Secondary Backup** server with `x-handled-by: secondary-backup`.
 
 ## Deployment Options
 
@@ -17,9 +17,9 @@ Zero-cost, automatic active-passive failover router for your WhatsApp AI Assista
 2. Name it `whatsapp-failover-router` and click **Deploy**.
 3. Click **Edit code**, replace everything with the contents of `worker.js`, and click **Deploy**.
 4. Go to **Settings** → **Variables** and add:
-   - `PRIMARY_URL`: Your Railway primary app URL (e.g. `https://whatsapp-ai-assistant-production-ab34.up.railway.app`)
-   - `BACKUP_URL`: Your Render backup app URL (e.g. `https://whatsapp-ai-assistant-ci54.onrender.com`)
-   - `TIMEOUT_MS`: `4000`
+   - `PRIMARY_URL`: Your active primary app URL (e.g. `https://whatsapp-ai-assistant-ci54.onrender.com`)
+   - `BACKUP_URL`: Your secondary backup app URL (e.g. `https://whatsapp-ai-assistant-production-ab34.up.railway.app`)
+   - `TIMEOUT_MS`: `18000`
 
 ### Option B: Using Wrangler CLI
 

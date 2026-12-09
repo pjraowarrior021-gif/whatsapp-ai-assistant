@@ -2,19 +2,19 @@
  * WhatsApp AI Assistant - Zero-Downtime Failover Router
  * Cloudflare Worker for Active-Passive Cloud Hosting (₹0 Budget)
  *
- * Automatically routes incoming Meta WhatsApp webhooks to the Primary server (Railway),
- * and transparently fails over to the Secondary Backup server (Render) if the Primary
- * times out or returns a 5xx error.
+ * Automatically routes incoming Meta WhatsApp webhooks to the Primary server (Render),
+ * and transparently fails over to the Secondary Backup server if the Primary
+ * times out, returns a 5xx error, or returns a platform 404 on core routes.
  */
 
 export default {
   async fetch(request, env, _ctx) {
-    const PRIMARY = (env.PRIMARY_URL || 'https://whatsapp-ai-assistant-production-ab34.up.railway.app').replace(
+    const PRIMARY = (env.PRIMARY_URL || 'https://whatsapp-ai-assistant-ci54.onrender.com').replace(/\/+$/, '');
+    const BACKUP = (env.BACKUP_URL || 'https://whatsapp-ai-assistant-production-ab34.up.railway.app').replace(
       /\/+$/,
       ''
     );
-    const BACKUP = (env.BACKUP_URL || 'https://whatsapp-ai-assistant-ci54.onrender.com').replace(/\/+$/, '');
-    const TIMEOUT_MS = parseInt(env.TIMEOUT_MS || '4000', 10);
+    const TIMEOUT_MS = parseInt(env.TIMEOUT_MS || '18000', 10);
 
     const url = new URL(request.url);
 
@@ -71,12 +71,11 @@ export default {
       }
     };
 
-    // 1. Try Primary Server (Render)
+    // 1. Try Primary Server
     try {
       const response = await executeFetch(primaryTarget);
-      // If primary responds with 2xx, 3xx, or 4xx, it is alive and functional
-      // (Note: 4xx is a client error, not a server failure, so don't failover on 401/403/404)
-      if (response.status < 500) {
+      const isCoreRoute404 = response.status === 404 && (url.pathname === '/health' || url.pathname === '/webhook');
+      if (response.status < 500 && !isCoreRoute404) {
         const responseHeaders = new Headers(response.headers);
         responseHeaders.set('x-handled-by', 'primary');
         return new Response(response.body, {
