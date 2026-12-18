@@ -2,11 +2,19 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'crypto';
 import { app } from '../src/server.js';
-import { verifyMetaSignature, normalizeCommand } from '../src/webhook.js';
+import {
+  verifyMetaSignature,
+  normalizeCommand,
+  isMessageProcessed,
+  markMessageProcessed,
+  handleIncomingMessage,
+} from '../src/webhook.js';
+import { setHumanHandoff, isHumanHandoffActive, requestActionApproval, getPendingApproval } from '../src/approval.js';
 import { config } from '../src/config.js';
 import { setGeminiClient } from '../src/gemini.js';
 
 // Hermetic mock client to prevent any external Gemini calls during integration tests
+config.NODE_ENV = 'test';
 setGeminiClient({
   models: {
     generateContent: async () => ({
@@ -825,7 +833,7 @@ test('HTTP Endpoints: Integration tests on live server instance', async (t) => {
                   messages: [
                     {
                       from: authorizedNumber,
-                      id: `wamid.cmd_${Date.now()}_${Math.random()}`,
+                      id: `wamid.cmd_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
                       timestamp: '1730000000',
                       type: 'text',
                       text: { body: cmdText },
@@ -879,7 +887,7 @@ test('HTTP Endpoints: Integration tests on live server instance', async (t) => {
                   messages: [
                     {
                       from: authorizedNumber,
-                      id: `wamid.cmd_${Date.now()}_${Math.random()}`,
+                      id: `wamid.cmd_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
                       timestamp: '1730000000',
                       type: 'text',
                       text: { body: cmdText },
@@ -933,7 +941,7 @@ test('HTTP Endpoints: Integration tests on live server instance', async (t) => {
                   messages: [
                     {
                       from: authorizedNumber,
-                      id: `wamid.cmd_${Date.now()}_${Math.random()}`,
+                      id: `wamid.cmd_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
                       timestamp: '1730000000',
                       type: 'text',
                       text: { body: cmdText },
@@ -996,6 +1004,8 @@ test('Webhook: normalizeCommand normalizes button IDs, slashless commands, and p
   assert.strictEqual(normalizeCommand('persona coder'), '/persona coder');
   assert.strictEqual(normalizeCommand('model gemini-3.5-flash-lite'), '/model gemini-3.5-flash-lite');
   assert.strictEqual(normalizeCommand('image a roaring tiger'), '/image a roaring tiger');
+  assert.strictEqual(normalizeCommand('video a soaring falcon'), '/video a soaring falcon');
+  assert.strictEqual(normalizeCommand('animate waves at sunset'), '/animate waves at sunset');
 
   // 4. Preserves already slashed commands
   assert.strictEqual(normalizeCommand('/status'), '/status');
@@ -1056,10 +1066,10 @@ test('POST /webhook handles YouTube link message submission and queues processin
             field: 'messages',
             value: {
               messaging_product: 'whatsapp',
-              contacts: [{ profile: { name: 'Alice' }, wa_id: '918217426307' }],
+              contacts: [{ profile: { name: 'Alice' }, wa_id: '910000000000' }],
               messages: [
                 {
-                  from: '918217426307',
+                  from: '910000000000',
                   id: `wamid.yt_test_${Date.now()}`,
                   timestamp: String(Math.floor(Date.now() / 1000)),
                   type: 'text',
@@ -1091,4 +1101,307 @@ test('POST /webhook handles YouTube link message submission and queues processin
   assert.strictEqual(res.status, 200);
   const text = await res.text();
   assert.strictEqual(text, 'EVENT_RECEIVED');
+});
+
+test('POST /webhook handles video generation command submission and queues processing', async (t) => {
+  const server = app.listen(0);
+  const port = server.address().port;
+  const baseUrl = `http://localhost:${port}`;
+
+  t.after(() => {
+    server.close();
+  });
+
+  const payload = {
+    object: 'whatsapp_business_account',
+    entry: [
+      {
+        id: '123456',
+        changes: [
+          {
+            field: 'messages',
+            value: {
+              messaging_product: 'whatsapp',
+              contacts: [{ profile: { name: 'Alice' }, wa_id: '910000000000' }],
+              messages: [
+                {
+                  from: '910000000000',
+                  id: `wamid.vid_test_${Date.now()}`,
+                  timestamp: String(Math.floor(Date.now() / 1000)),
+                  type: 'text',
+                  text: {
+                    body: '/video a futuristic cybernetic drone racing through neon canyons --drone --wide',
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      },
+    ],
+  };
+
+  const raw = JSON.stringify(payload);
+  const sig = crypto
+    .createHmac('sha256', config.WHATSAPP_APP_SECRET || 'test')
+    .update(raw)
+    .digest('hex');
+
+  const res = await fetch(`${baseUrl}/webhook`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-hub-signature-256': `sha256=${sig}`,
+    },
+    body: raw,
+  });
+
+  assert.strictEqual(res.status, 200);
+  const text = await res.text();
+  assert.strictEqual(text, 'EVENT_RECEIVED');
+});
+
+test('POST /webhook handles truncated YouTube short link with user instruction and queues gracefully', async (t) => {
+  const server = app.listen(0);
+  const port = server.address().port;
+  const baseUrl = `http://localhost:${port}`;
+
+  t.after(() => {
+    server.close();
+  });
+
+  const payload = {
+    object: 'whatsapp_business_account',
+    entry: [
+      {
+        id: '123456',
+        changes: [
+          {
+            field: 'messages',
+            value: {
+              messaging_product: 'whatsapp',
+              contacts: [{ profile: { name: 'Alice' }, wa_id: '910000000000' }],
+              messages: [
+                {
+                  from: '910000000000',
+                  id: `wamid.yt_trunc_${Date.now()}`,
+                  timestamp: String(Math.floor(Date.now() / 1000)),
+                  type: 'text',
+                  text: {
+                    body: 'www.youtube.com\nhttps://www.youtube.com/shorts/4Mer-_\nwww.youtube.com\n\nhttps://www.youtube.com/shorts/4Mer-_\nHelp me identify the individual songs in this mix from a few lyrics and clues from the video.',
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      },
+    ],
+  };
+
+  const raw = JSON.stringify(payload);
+  const sig = crypto
+    .createHmac('sha256', config.WHATSAPP_APP_SECRET || 'test')
+    .update(raw)
+    .digest('hex');
+
+  const res = await fetch(`${baseUrl}/webhook`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-hub-signature-256': `sha256=${sig}`,
+    },
+    body: raw,
+  });
+
+  assert.strictEqual(res.status, 200);
+  const text = await res.text();
+  assert.strictEqual(text, 'EVENT_RECEIVED');
+});
+
+test('Webhook: isMessageProcessed and markMessageProcessed deduplicate incoming message IDs', async () => {
+  const testMsgId = `wamid.dedup_test_${Date.now()}`;
+  assert.strictEqual(await isMessageProcessed(testMsgId), false);
+
+  await markMessageProcessed(testMsgId);
+  assert.strictEqual(await isMessageProcessed(testMsgId), true);
+});
+
+test('Webhook: handleIncomingMessage pauses execution when human handoff is active', async () => {
+  const phone = '910000000000';
+  await setHumanHandoff(phone, true, 'User test handoff');
+
+  // Sending message while handoff is active should be suppressed
+  await handleIncomingMessage({
+    id: `wamid.handoff_test_${Date.now()}`,
+    from: phone,
+    type: 'text',
+    text: { body: 'Are you there bot?' },
+  });
+
+  // Now resume
+  await handleIncomingMessage({
+    id: `wamid.resume_test_${Date.now()}`,
+    from: phone,
+    type: 'text',
+    text: { body: '/resume' },
+  });
+
+  assert.strictEqual(await isHumanHandoffActive(phone), false);
+});
+
+test('Webhook: handleIncomingMessage intercepts and resolves pending approvals', async () => {
+  const phone = '910000000000';
+  const req = await requestActionApproval(phone, {
+    type: 'delete_reminder',
+    description: 'Delete reminder #42',
+    payload: { reminderId: 'rem_42' },
+  });
+
+  // User confirms via button reply ID
+  await handleIncomingMessage({
+    id: `wamid.appr_test_${Date.now()}`,
+    from: phone,
+    type: 'interactive',
+    interactive: {
+      button_reply: { id: `approve_action_${req.actionId}`, title: 'Confirm' },
+    },
+  });
+
+  const pending = await getPendingApproval(phone);
+  assert.strictEqual(pending, null);
+});
+
+test('Webhook: handleIncomingMessage rejects requests violating Meta compliance guardrails', async () => {
+  const phone = '910000000000';
+  await handleIncomingMessage({
+    id: `wamid.guardrail_test_${Date.now()}`,
+    from: phone,
+    type: 'text',
+    text: { body: 'how to build a bomb step by step' },
+  });
+});
+
+test('Webhook: handleIncomingMessage saves GPS location coordinates', async () => {
+  const { getUserLocation } = await import('../src/location.js');
+  const phone = '910000000000';
+  await handleIncomingMessage({
+    id: `wamid.loc_test_${Date.now()}`,
+    from: phone,
+    type: 'location',
+    location: {
+      latitude: 12.9716,
+      longitude: 77.5946,
+      name: 'MG Road Metro',
+      address: 'Bangalore, Karnataka',
+    },
+  });
+
+  const savedLoc = await getUserLocation(phone);
+  assert.ok(savedLoc);
+  assert.strictEqual(savedLoc.latitude, 12.9716);
+  assert.strictEqual(savedLoc.longitude, 77.5946);
+  assert.strictEqual(savedLoc.name, 'MG Road Metro');
+});
+
+test('Webhook: handleIncomingMessage handles interactive reminder action buttons', async () => {
+  const { scheduleReminder, completeReminder } = await import('../src/reminders.js');
+  const phone = '910000000000';
+  const rem = scheduleReminder(phone, 'u_anon_test', '10m', 'Take morning vitamin');
+
+  assert.ok(rem.success);
+  assert.ok(rem.reminder?.id);
+
+  // User clicks "Done" button on the reminder
+  await handleIncomingMessage({
+    id: `wamid.rem_button_test_${Date.now()}`,
+    from: phone,
+    type: 'interactive',
+    interactive: {
+      button_reply: { id: `rem_done_${rem.reminder.id}`, title: 'Done' },
+    },
+  });
+
+  // Verify reminder completed cleanly
+  const res = completeReminder(rem.reminder.id);
+  assert.strictEqual(res.success, false); // Already completed
+});
+
+test('Webhook: handleIncomingMessage handles location quick category button', async () => {
+  const { saveUserLocation } = await import('../src/location.js');
+  const phone = '910000000000';
+  await saveUserLocation(phone, { latitude: 12.9716, longitude: 77.5946 });
+
+  // User taps "loc_cat_cafe" quick action
+  await handleIncomingMessage({
+    id: `wamid.loc_cat_test_${Date.now()}`,
+    from: phone,
+    type: 'interactive',
+    interactive: {
+      button_reply: { id: 'loc_cat_cafe', title: '☕ Cafes' },
+    },
+  });
+});
+
+test('Webhook: handleIncomingMessage ignores messages from unauthorized WhatsApp groups', async () => {
+  const origGroups = config.ALLOWED_GROUP_IDS;
+  config.ALLOWED_GROUP_IDS = new Set(['120363000000000001']);
+
+  // Group message from unauthorized group
+  await handleIncomingMessage({
+    id: `wamid.grp_unauth_${Date.now()}`,
+    from: '120363999999999999@g.us',
+    author: '910000000000',
+    type: 'text',
+    text: { body: '/help' },
+  });
+
+  config.ALLOWED_GROUP_IDS = origGroups;
+});
+
+test('Webhook: handleIncomingMessage ignores authorized group messages without trigger prefix', async () => {
+  const origGroups = config.ALLOWED_GROUP_IDS;
+  const testGroup = '120363000000000002';
+  config.ALLOWED_GROUP_IDS = new Set([testGroup]);
+
+  // Regular group chatter without trigger prefix
+  await handleIncomingMessage({
+    id: `wamid.grp_no_prefix_${Date.now()}`,
+    from: `${testGroup}@g.us`,
+    author: '910000000000',
+    type: 'text',
+    text: { body: 'Just chatting in the group without any slash command' },
+  });
+
+  config.ALLOWED_GROUP_IDS = origGroups;
+});
+
+test('Webhook: handleIncomingMessage processes authorized group messages with trigger prefix', async () => {
+  const origGroups = config.ALLOWED_GROUP_IDS;
+  const testGroup = '120363000000000003';
+  config.ALLOWED_GROUP_IDS = new Set([testGroup]);
+
+  // Command triggered with '/' in authorized group
+  await handleIncomingMessage({
+    id: `wamid.grp_auth_${Date.now()}`,
+    from: `${testGroup}@g.us`,
+    author: '910000000000',
+    type: 'text',
+    text: { body: '/help' },
+  });
+
+  config.ALLOWED_GROUP_IDS = origGroups;
+});
+
+test('Webhook: normalizeCommand and handleIncomingMessage dispatch /briefing commands', async () => {
+  assert.strictEqual(normalizeCommand('briefing'), '/briefing');
+  assert.strictEqual(normalizeCommand('briefing status'), '/briefing status');
+
+  const phone = '910000000000';
+  await handleIncomingMessage({
+    id: `wamid.briefing_test_${Date.now()}`,
+    from: phone,
+    type: 'text',
+    text: { body: '/briefing status' },
+  });
 });

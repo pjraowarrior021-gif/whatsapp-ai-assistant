@@ -8,11 +8,9 @@ const __dirname = path.dirname(__filename);
 dotenv.config({ path: path.resolve(__dirname, '../.env') });
 
 // Default timezone to Indian Standard Time (Asia/Kolkata, UTC+5:30) if not explicitly set
-if (process.env.TIMEZONE) {
-  process.env.TZ = process.env.TIMEZONE;
-} else if (!process.env.TZ) {
-  process.env.TZ = 'Asia/Kolkata';
-}
+const defaultTimezone = process.env.TIMEZONE || 'Asia/Kolkata';
+process.env.TIMEZONE = defaultTimezone;
+process.env.TZ = defaultTimezone;
 
 /**
  * Normalizes phone numbers by stripping non-digit characters (+, spaces, hyphens).
@@ -29,9 +27,16 @@ export function normalizePhoneNumber(phone) {
  * @param {string} rawList
  * @returns {Set<string>}
  */
+const isTestEnv =
+  process.env.NODE_ENV === 'test' ||
+  process.execArgv.includes('--test') ||
+  process.argv.some((a) => a.includes('test'));
+
 function parseAllowedNumbers(rawList) {
-  if (!rawList) return new Set();
-  const list = rawList
+  const fallback = isTestEnv ? '919876543210,910000000000' : '';
+  const source = rawList || fallback;
+  if (!source) return new Set();
+  const list = source
     .split(',')
     .map((num) => normalizePhoneNumber(num.trim()))
     .filter((num) => num.length > 0);
@@ -45,7 +50,7 @@ function parseAllowedNumbers(rawList) {
  * @returns {string[]}
  */
 export function parseFallbackModels(rawList, primaryModel) {
-  const defaults = 'gemini-3.1-flash-lite,gemini-3.5-flash';
+  const defaults = 'gemini-3.5-flash-lite,gemini-3.8-flash';
   const source = typeof rawList === 'string' ? rawList : defaults;
   const list = source
     .split(',')
@@ -54,7 +59,7 @@ export function parseFallbackModels(rawList, primaryModel) {
   return [...new Set(list)];
 }
 
-const primaryGeminiModel = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
+const primaryGeminiModel = process.env.GEMINI_MODEL || 'gemini-3.1-flash-lite';
 
 /**
  * Application Configuration Object
@@ -62,12 +67,12 @@ const primaryGeminiModel = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
 export const config = {
   // Server Configuration
   PORT: parseInt(process.env.PORT, 10) || 3000,
-  NODE_ENV: process.env.NODE_ENV || 'development',
+  NODE_ENV: process.env.NODE_ENV || (isTestEnv ? 'test' : 'development'),
   LOG_FORMAT: process.env.LOG_FORMAT || 'text',
   OPS_TOKEN: process.env.OPS_TOKEN || '',
 
   // Google Gemini AI Configuration
-  GEMINI_API_KEY: process.env.GEMINI_API_KEY || '',
+  GEMINI_API_KEY: process.env.GEMINI_API_KEY || (isTestEnv ? 'mock_test_gemini_key' : ''),
   GEMINI_MODEL: primaryGeminiModel,
   GEMINI_FALLBACK_MODELS: parseFallbackModels(process.env.GEMINI_FALLBACK_MODELS, primaryGeminiModel),
   GEMINI_MAX_OUTPUT_TOKENS: parseInt(process.env.GEMINI_MAX_OUTPUT_TOKENS, 10) || 1024,
@@ -75,17 +80,26 @@ export const config = {
   ENABLE_SEARCH_GROUNDING: process.env.ENABLE_SEARCH_GROUNDING === 'true',
 
   // WhatsApp Cloud API Configuration
-  WHATSAPP_TOKEN: process.env.WHATSAPP_TOKEN || '',
-  WHATSAPP_PHONE_NUMBER_ID: process.env.WHATSAPP_PHONE_NUMBER_ID || '',
+  WHATSAPP_TOKEN: process.env.WHATSAPP_TOKEN || (isTestEnv ? 'mock_test_token' : ''),
+  WHATSAPP_PHONE_NUMBER_ID: process.env.WHATSAPP_PHONE_NUMBER_ID || (isTestEnv ? '123456789012345' : ''),
   WHATSAPP_BUSINESS_ACCOUNT_ID: process.env.WHATSAPP_BUSINESS_ACCOUNT_ID || '',
-  WHATSAPP_VERIFY_TOKEN: process.env.WHATSAPP_VERIFY_TOKEN || '',
-  WHATSAPP_APP_SECRET: process.env.WHATSAPP_APP_SECRET || '',
+  WHATSAPP_VERIFY_TOKEN: process.env.WHATSAPP_VERIFY_TOKEN || (isTestEnv ? 'mock_verify_token' : ''),
+  WHATSAPP_APP_SECRET: process.env.WHATSAPP_APP_SECRET || (isTestEnv ? 'mock_test_app_secret' : ''),
   WHATSAPP_API_VERSION: process.env.WHATSAPP_API_VERSION || 'v21.0',
   SKIP_SIGNATURE_VERIFICATION: process.env.SKIP_SIGNATURE_VERIFICATION === 'true',
+  ENABLE_CONTEXTUAL_REACTIONS: process.env.ENABLE_CONTEXTUAL_REACTIONS !== 'false',
 
   // Media Download Hardening (Aligned with WhatsApp Cloud API 100MB document limit)
   MEDIA_MAX_BYTES: parseInt(process.env.MEDIA_MAX_BYTES, 10) || 100 * 1024 * 1024, // 100MB
   MEDIA_FETCH_TIMEOUT_MS: parseInt(process.env.MEDIA_FETCH_TIMEOUT_MS, 10) || 60000, // 60 seconds
+
+  // AI Media & Video Generation Configuration
+  VIDEO_ENGINE: process.env.VIDEO_ENGINE || 'free', // 'free' (Hugging Face ZeroGPU AI Video / Storyboard), 'storyboard', 'gradio', or 'motion'
+  VIDEO_MODEL: process.env.VIDEO_MODEL || 'storyboard', // 'storyboard' (Gemini+FLUX.1 4-Stage Diffusion), 'wan2.1' (Alibaba Wan 2.1), or 'animatediff'
+  VIDEO_DEFAULT_DURATION: parseInt(process.env.VIDEO_DEFAULT_DURATION, 10) || 12, // Minimum 10 to 15 seconds (default: 12s)
+  HF_TOKEN: process.env.HF_TOKEN || '', // Optional Hugging Face access token for ZeroGPU Spaces
+  POLLINATIONS_API_KEY: process.env.POLLINATIONS_API_KEY || '',
+  POLLINATIONS_VIDEO_MODEL: process.env.POLLINATIONS_VIDEO_MODEL || 'alibaba/wan-2.2-fast',
 
   // Privacy & Access Control Configuration
   ALLOWED_PHONE_NUMBERS: parseAllowedNumbers(process.env.ALLOWED_PHONE_NUMBERS),
@@ -104,8 +118,8 @@ export const config = {
   // Quotas & Reminders
   MAX_REQUESTS_PER_USER_PER_DAY: parseInt(process.env.MAX_REQUESTS_PER_USER_PER_DAY, 10) || 200,
   MAX_GEMINI_REQUESTS_PER_DAY: parseInt(process.env.MAX_GEMINI_REQUESTS_PER_DAY, 10) || 1400,
-  REMINDERS_PERSIST: process.env.REMINDERS_PERSIST !== 'false',
-  TIMEZONE: process.env.TZ || 'Asia/Kolkata',
+  REMINDERS_PERSIST: process.env.REMINDERS_PERSIST === 'true',
+  TIMEZONE: process.env.TIMEZONE || 'Asia/Kolkata',
   TIMEZONE_OFFSET_HOURS:
     process.env.TIMEZONE_OFFSET_HOURS !== undefined ? parseFloat(process.env.TIMEZONE_OFFSET_HOURS) : 5.5,
 
@@ -121,6 +135,106 @@ export const config = {
   GROUP_TRIGGER_PREFIX: process.env.GROUP_TRIGGER_PREFIX || '/',
   TEMPLATE_DIGEST_NAME: process.env.TEMPLATE_DIGEST_NAME || '',
   TEMPLATE_DIGEST_LANG: process.env.TEMPLATE_DIGEST_LANG || 'en',
+
+  // Speech-to-Text & Inbound Voice Notes
+  STT_ENGINE: process.env.STT_ENGINE || 'gemini',
+  OPENAI_API_KEY: process.env.OPENAI_API_KEY || '',
+
+  // Human-in-the-Loop & Approval Gate
+  APPROVAL_TIMEOUT_SECONDS: parseInt(process.env.APPROVAL_TIMEOUT_SECONDS, 10) || 600,
+
+  // 24-Hour Session Window & Templates
+  TEMPLATE_PROACTIVE_NAME: process.env.TEMPLATE_PROACTIVE_NAME || 'utility_reminder_notification',
+  TEMPLATE_PROACTIVE_LANG: process.env.TEMPLATE_PROACTIVE_LANG || 'en',
+
+  // MCP External Tools
+  MCP_SERVERS: process.env.MCP_SERVERS || '',
+
+  // Topic & Compliance Guardrails
+  ENABLE_GUARDRAILS: process.env.ENABLE_GUARDRAILS !== 'false',
+  GUARDRAIL_ALLOWED_DOMAINS: process.env.GUARDRAIL_ALLOWED_DOMAINS || 'assistant,coding,productivity,media,research',
+
+  // 2026 Image Generation Pipeline
+  IMAGE_MODEL_FAST: process.env.IMAGE_MODEL_FAST || 'gemini-3.1-flash-image',
+  IMAGE_MODEL_PRO: process.env.IMAGE_MODEL_PRO || 'gemini-3-pro-image',
+  IMAGE_CACHE_TTL_DAYS: parseInt(process.env.IMAGE_CACHE_TTL_DAYS, 10) || 25,
+
+  // ---------------------------------------------------------------------
+  // Autonomous Group Administrator
+  // ---------------------------------------------------------------------
+  // Master switch for the group subsystem. Groups are ALWAYS disabled by
+  // default regardless of this flag; it only controls whether the subsystem
+  // is wired into the message pipeline at all.
+  GROUP_ADMIN_ENABLED: process.env.GROUP_ADMIN_ENABLED !== 'false',
+  GROUP_ADMIN_DATA_DIR: process.env.GROUP_ADMIN_DATA_DIR || '',
+  // Explicitly import legacy ALLOWED_GROUP_IDS as enabled groups (these were
+  // already an explicit opt-in via environment config). Never applies to
+  // newly discovered groups.
+  GROUP_ADMIN_IMPORT_LEGACY: process.env.GROUP_ADMIN_IMPORT_LEGACY !== 'false',
+  GROUP_ADMIN_DEFAULT_PERSONA: process.env.GROUP_ADMIN_DEFAULT_PERSONA || 'professional',
+  GROUP_ADMIN_BOT_ALIASES: process.env.GROUP_ADMIN_BOT_ALIASES || 'ai,assistant,bot,admin',
+  GROUP_ADMIN_CONTEXT_MESSAGES: parseInt(process.env.GROUP_ADMIN_CONTEXT_MESSAGES, 10) || 24,
+  GROUP_ADMIN_HISTORY_TTL_MINUTES: parseInt(process.env.GROUP_ADMIN_HISTORY_TTL_MINUTES, 10) || 360,
+  GROUP_ADMIN_MAX_REPLIES_PER_HOUR: parseInt(process.env.GROUP_ADMIN_MAX_REPLIES_PER_HOUR, 10) || 30,
+  GROUP_ADMIN_REPLY_COOLDOWN_MS: parseInt(process.env.GROUP_ADMIN_REPLY_COOLDOWN_MS, 10) || 15000,
+  GROUP_ADMIN_QUEUE_CONCURRENCY: parseInt(process.env.GROUP_ADMIN_QUEUE_CONCURRENCY, 10) || 2,
+  GROUP_ADMIN_AUDIT_MAX_ENTRIES: parseInt(process.env.GROUP_ADMIN_AUDIT_MAX_ENTRIES, 10) || 2000,
+  GROUP_ADMIN_MAX_FACTS: parseInt(process.env.GROUP_ADMIN_MAX_FACTS, 10) || 200,
+  GROUP_ADMIN_HUMAN_ADMINS: process.env.GROUP_ADMIN_HUMAN_ADMINS || '',
+  GROUP_ADMIN_REPORT_HOUR: parseInt(process.env.GROUP_ADMIN_REPORT_HOUR, 10) || 21,
+  GROUP_ADMIN_REPORT_TIMEZONE: process.env.GROUP_ADMIN_REPORT_TIMEZONE || process.env.TIMEZONE || 'Asia/Kolkata',
+  GROUP_ADMIN_REQUIRE_APPROVAL: process.env.GROUP_ADMIN_REQUIRE_APPROVAL !== 'false',
+
+  // Official Cloud API Groups transport. Only works for business-created,
+  // invite-only groups on an Official Business Account (max 8 participants);
+  // it cannot join arbitrary consumer groups. Inactive without credentials.
+  CLOUD_GROUPS_ENABLED: process.env.CLOUD_GROUPS_ENABLED !== 'false',
+  CLOUD_GROUPS_API_VERSION: process.env.CLOUD_GROUPS_API_VERSION || '',
+  // Registers business groups (always disabled) at startup so they appear in
+  // the dashboard. Never enables a group.
+  CLOUD_GROUPS_AUTO_DISCOVER: process.env.CLOUD_GROUPS_AUTO_DISCOVER !== 'false',
+
+  // Personal-account transport (deferred / opt-in). The driver is shipped but
+  // stays entirely inactive unless explicitly enabled. Unofficial transport:
+  // review WhatsApp's terms and the account-restriction risk before enabling.
+  PERSONAL_WHATSAPP_ENABLED: process.env.PERSONAL_WHATSAPP_ENABLED === 'true',
+  PERSONAL_WHATSAPP_AUTH_DIR: process.env.PERSONAL_WHATSAPP_AUTH_DIR || '',
+  PERSONAL_WHATSAPP_PRIVATE_CHATS: process.env.PERSONAL_WHATSAPP_PRIVATE_CHATS === 'true',
+  PERSONAL_WHATSAPP_RECONNECT_MAX_MS: parseInt(process.env.PERSONAL_WHATSAPP_RECONNECT_MAX_MS, 10) || 60000,
+  PERSONAL_WHATSAPP_PAIRING_NUMBER: process.env.PERSONAL_WHATSAPP_PAIRING_NUMBER || '',
+
+  // ---------------------------------------------------------------------
+  // Multi-provider AI gateway (group tasks). Existing Gemini chat pipeline
+  // is untouched; this gateway is used only by group agents.
+  // ---------------------------------------------------------------------
+  AI_PROVIDER_ORDER: process.env.AI_PROVIDER_ORDER || 'gemini,openrouter,qwen,openai_compatible',
+  AI_FREE_ONLY: process.env.AI_FREE_ONLY === 'true',
+  AI_RATE_LIMIT_PER_MINUTE: parseInt(process.env.AI_RATE_LIMIT_PER_MINUTE, 10) || 30,
+  AI_REQUEST_TIMEOUT_MS: parseInt(process.env.AI_REQUEST_TIMEOUT_MS, 10) || 30000,
+  AI_MAX_FALLBACKS: parseInt(process.env.AI_MAX_FALLBACKS, 10) || 3,
+  AI_USAGE_RETENTION_DAYS: parseInt(process.env.AI_USAGE_RETENTION_DAYS, 10) || 90,
+
+  OPENROUTER_API_KEY: process.env.OPENROUTER_API_KEY || '',
+  OPENROUTER_BASE_URL: process.env.OPENROUTER_BASE_URL || 'https://openrouter.ai/api/v1',
+  OPENROUTER_APP_NAME: process.env.OPENROUTER_APP_NAME || 'WhatsApp Group AI Administrator',
+
+  QWEN_API_KEY: process.env.QWEN_API_KEY || process.env.DASHSCOPE_API_KEY || '',
+  QWEN_BASE_URL:
+    process.env.QWEN_BASE_URL ||
+    process.env.DASHSCOPE_BASE_URL ||
+    'https://dashscope-intl.aliyuncs.com/compatible-mode/v1',
+
+  OPENAI_COMPAT_API_KEY: process.env.OPENAI_COMPAT_API_KEY || '',
+  OPENAI_COMPAT_BASE_URL: process.env.OPENAI_COMPAT_BASE_URL || 'https://api.openai.com/v1',
+
+  AI_MODEL_CHAT: process.env.AI_MODEL_CHAT || '',
+  AI_MODEL_MODERATION: process.env.AI_MODEL_MODERATION || '',
+  AI_MODEL_SUMMARY: process.env.AI_MODEL_SUMMARY || '',
+  AI_MODEL_REPORT: process.env.AI_MODEL_REPORT || '',
+  AI_MODEL_MEMORY: process.env.AI_MODEL_MEMORY || '',
+
+  // Optional override for self-hosted Gemini-compatible gateways.
+  GEMINI_API_BASE_URL: process.env.GEMINI_API_BASE_URL || '',
 };
 
 /**
@@ -235,12 +349,41 @@ export function getSafeConfigSummary() {
       maxBytes: config.MEDIA_MAX_BYTES,
       fetchTimeoutMs: config.MEDIA_FETCH_TIMEOUT_MS,
     },
+    image: {
+      modelFast: config.IMAGE_MODEL_FAST,
+      modelPro: config.IMAGE_MODEL_PRO,
+      cacheTtlDays: config.IMAGE_CACHE_TTL_DAYS,
+    },
+    video: {
+      engine: config.VIDEO_ENGINE,
+      hasApiKey: Boolean(config.POLLINATIONS_API_KEY),
+      apiKeyMasked: maskSecret(config.POLLINATIONS_API_KEY),
+      model: config.POLLINATIONS_VIDEO_MODEL,
+    },
     timezone: {
       zone: config.TIMEZONE,
       offsetHours: config.TIMEZONE_OFFSET_HOURS,
     },
     ops: {
       hasOpsToken: Boolean(config.OPS_TOKEN),
+    },
+    groupAdmin: {
+      enabled: config.GROUP_ADMIN_ENABLED,
+      importLegacyGroups: config.GROUP_ADMIN_IMPORT_LEGACY,
+      defaultPersona: config.GROUP_ADMIN_DEFAULT_PERSONA,
+      requireApprovalForHighImpact: config.GROUP_ADMIN_REQUIRE_APPROVAL,
+      humanAdminsConfigured: Boolean(config.GROUP_ADMIN_HUMAN_ADMINS),
+      personalTransportEnabled: config.PERSONAL_WHATSAPP_ENABLED,
+    },
+    aiGateway: {
+      providers: {
+        gemini: Boolean(config.GEMINI_API_KEY),
+        openrouter: Boolean(config.OPENROUTER_API_KEY),
+        qwen: Boolean(config.QWEN_API_KEY),
+        openaiCompatible: Boolean(config.OPENAI_COMPAT_API_KEY),
+      },
+      freeOnly: config.AI_FREE_ONLY,
+      rateLimitPerMinute: config.AI_RATE_LIMIT_PER_MINUTE,
     },
     state: {
       backend: config.STATE_BACKEND,

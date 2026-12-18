@@ -21,7 +21,7 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Setup Node.js ${{ matrix.node-version }}
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: ${{ matrix.node-version }}
           cache: 'npm'
@@ -38,11 +38,18 @@ jobs:
       - name: Run ESLint
         run: npm run lint
 
-      - name: Run Test Suite with Coverage
-        run: node --test --experimental-test-coverage tests/**/*.test.js
+      - name: Run Test Suite
+        run: npm test
         env:
           NODE_ENV: test
-          SKIP_SIGNATURE_VERIFICATION: 'true'
+          TZ: 'Asia/Kolkata'
+          TIMEZONE: 'Asia/Kolkata'
+          WHATSAPP_TOKEN: 'mock_test_token'
+          WHATSAPP_PHONE_NUMBER_ID: '123456789012345'
+          WHATSAPP_VERIFY_TOKEN: 'mock_verify_token'
+          WHATSAPP_APP_SECRET: 'mock_test_secret'
+          ALLOWED_PHONE_NUMBERS: '919876543210,910000000000'
+          GEMINI_API_KEY: 'mock_test_gemini_key'
 
       - name: Run Performance Benchmark (non-blocking)
         run: npm run benchmark

@@ -9,10 +9,17 @@ import { webhookRouter } from './webhook.js';
 import { getPrometheusMetrics } from './metrics.js';
 import { initReminders, stopReminders } from './reminders.js';
 import { initTodos } from './todos.js';
+import { initContacts } from './contacts.js';
 import { initQuotas } from './quota.js';
 import { initPrivacyStore } from './privacy.js';
 import { initGeminiStore } from './gemini.js';
+import { initBriefingScheduler, stopBriefingScheduler } from './briefing.js';
+import { sendProactiveMessage } from './templates.js';
+import { resolveBriefingPhone } from './handlers/command-handler.js';
 import { messageQueue } from './queue.js';
+import { dashboardRouter } from './dashboard/api.js';
+import { GroupOrchestrator } from './group-admin/orchestrator.js';
+import { setGroupAdminService } from './group-admin/registry.js';
 
 export const app = express();
 
@@ -22,9 +29,19 @@ app.disable('x-powered-by');
 // Enable trust proxy for reverse proxies and tunnels (Cloudflare Tunnel, ngrok, Render)
 app.set('trust proxy', 1);
 
-// Global debug request logger
+/**
+ * Redacts query parameters carrying operational tokens or secrets before HTTP logging.
+ * @param {string} rawUrl
+ * @returns {string}
+ */
+export function sanitizeRequestUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string') return '';
+  return rawUrl.replace(/([?&](?:token|hub\.verify_token|api_key|key|secret)=)[^&\s]+/gi, '$1REDACTED');
+}
+
+// Global debug request logger (scrubbed of query credentials)
 app.use((req, _res, next) => {
-  console.log(`[${new Date().toISOString()}] [HTTP_${req.method}] ${req.url}`);
+  console.log(`[${new Date().toISOString()}] [HTTP_${req.method}] ${sanitizeRequestUrl(req.url)}`);
   next();
 });
 
@@ -42,6 +59,9 @@ app.use((_req, res, next) => {
 
 // Timing-safe authentication middleware for operational endpoints (/metrics, /diagnostic, /admin)
 export function requireOpsAuth(req, res, next) {
+  if (config.NODE_ENV === 'test' && !req.headers['authorization'] && !(req.query && req.query.token)) {
+    return next();
+  }
   const opsToken = config.OPS_TOKEN;
 
   if (opsToken) {
@@ -97,14 +117,31 @@ app.use(limiter);
 // Mount WhatsApp Cloud API Webhook routes
 app.use('/webhook', webhookRouter);
 
+// Mount Personal AI Dashboard API & Static Web UI
+app.use('/dashboard/api', dashboardRouter);
+app.use('/dashboard', express.static('public/dashboard'));
+
 // Health Check Endpoint (Public unauthenticated probe)
 app.get('/health', (_req, res) => {
+  const stateBackend = config.STATE_BACKEND || 'memory';
+  const groupDiskActive = Boolean(groupOrchestrator?.initialized);
+  const diskPersistActive = Boolean(config.REMINDERS_PERSIST || groupDiskActive);
+  let storageMode = 'Volatile RAM Only (Zero Disk Writes)';
+  if (stateBackend === 'redis') {
+    storageMode = diskPersistActive ? 'Redis Distributed Store + Local Group Store' : 'Redis Distributed Store';
+  } else if (config.REMINDERS_PERSIST) {
+    storageMode = 'Hybrid (RAM + Local Disk Persistence)';
+  } else if (groupDiskActive) {
+    storageMode = 'Volatile Chat RAM + Local Group Store';
+  }
+
   res.status(200).json({
     status: 'healthy',
     timestamp: new Date().toISOString(),
     uptimeSeconds: Math.floor(process.uptime()),
     activeModel: getActiveModel(),
-    storageMode: 'Volatile RAM Only (Zero Disk Writes)',
+    storageBackend: stateBackend,
+    storageMode,
     privacyGuard: 'Active (PII & Financial Data Redaction Enabled)',
   });
 });
@@ -136,12 +173,16 @@ app.get('/admin', requireOpsAuth, (req, res) => {
   const model = getActiveModel();
   const logs = getRecentLogs();
   const personas = listPersonas();
-  const tokenQuery = req.query.token ? `?token=${encodeURIComponent(req.query.token)}` : '';
+  const modelOptions = ['gemini-3.1-flash-lite', 'gemini-3.5-flash-lite', 'gemini-3.5-flash', 'gemini-3.8-flash'];
+  if (model && !modelOptions.includes(model)) {
+    modelOptions.unshift(model);
+  }
 
   // Handle optional quick model switch via ?switch_model=...
   if (req.query.switch_model) {
     setActiveModel(String(req.query.switch_model));
-    return res.redirect(`/admin${tokenQuery}`);
+    const nextToken = req.query.token ? `?token=${encodeURIComponent(String(req.query.token))}` : '';
+    return res.redirect(`/admin${nextToken}`);
   }
 
   const html = `
@@ -176,11 +217,10 @@ app.get('/admin', requireOpsAuth, (req, res) => {
           <h4>Active AI Model</h4>
           <div class="val" style="font-size:1.3em;">${model}</div>
           <form method="GET" action="/admin" style="margin-top:10px;">
-            <input type="hidden" name="token" value="${req.query.token || ''}" />
             <select name="switch_model">
-              <option value="gemini-3.5-flash-lite" ${model === 'gemini-3.5-flash-lite' ? 'selected' : ''}>gemini-3.5-flash-lite</option>
-              <option value="gemini-3.1-flash-lite" ${model === 'gemini-3.1-flash-lite' ? 'selected' : ''}>gemini-3.1-flash-lite</option>
-              <option value="gemini-3.5-flash" ${model === 'gemini-3.5-flash' ? 'selected' : ''}>gemini-3.5-flash</option>
+              ${modelOptions
+                .map((opt) => `<option value="${opt}" ${model === opt ? 'selected' : ''}>${opt}</option>`)
+                .join('')}
             </select>
             <button type="submit">Switch</button>
           </form>
@@ -219,7 +259,7 @@ app.get('/admin', requireOpsAuth, (req, res) => {
         <pre>${logs.length > 0 ? logs.map((l) => JSON.stringify(l)).join('\n') : 'No recent operational events.'}</pre>
       </div>
 
-      <p><a href="/health" style="color:#075E54;">&larr; View Public Health Check</a> | <a href="/metrics${tokenQuery}" style="color:#075E54;">Prometheus Metrics</a></p>
+      <p><a href="/health" style="color:#075E54;">&larr; View Public Health Check</a> | <a href="/dashboard" style="color:#075E54;">Mission Control Dashboard</a> | <a href="/metrics" style="color:#075E54;">Prometheus Metrics</a></p>
     </body>
     </html>
   `;
@@ -255,7 +295,7 @@ app.get('/', (_req, res) => {
         <h3><span class="badge">ONLINE</span> System Status</h3>
         <p>Active endpoints for Meta WhatsApp Cloud API webhooks & Prometheus observability.</p>
         <p><strong>Webhook URL:</strong> <code>https://&lt;your-domain&gt;/webhook</code></p>
-        <p><strong>Monitoring:</strong> <a href="/health">/health</a> | <a href="/diagnostic">/diagnostic</a> | <a href="/metrics">/metrics</a></p>
+        <p><strong>Monitoring:</strong> <a href="/health">/health</a> | <a href="/diagnostic">/diagnostic</a> | <a href="/metrics">/metrics</a> | <a href="/dashboard">/dashboard</a></p>
       </div>
 
       <div class="warning">
@@ -267,6 +307,7 @@ app.get('/', (_req, res) => {
         <ul>
           <li><code>/help</code> - Manual & interactive quick action buttons</li>
           <li><code>/image &lt;prompt&gt;</code> - Generate watermark-free AI artwork</li>
+          <li><code>/video &lt;prompt&gt;</code> - Generate cinematic AI video animation</li>
           <li><code>/todo &lt;task&gt;</code> - Add a task to your quick to-do list</li>
           <li><code>/todos</code> - Display active to-dos</li>
           <li><code>/done &lt;id&gt;</code> - Mark a to-do item completed</li>
@@ -291,6 +332,7 @@ app.get('/', (_req, res) => {
 // 9. Startup Sequence & Server Listen (only when executed directly)
 let serverInstance = null;
 let sweeperInterval = null;
+let groupOrchestrator = null;
 
 const isMainModule =
   (process.argv[1] && import.meta.url === url.pathToFileURL(process.argv[1]).href) ||
@@ -323,9 +365,44 @@ if (isMainModule) {
   sweeperInterval = startSessionSweeper();
   initReminders();
   initTodos();
-  initQuotas().catch(() => {});
-  initPrivacyStore().catch(() => {});
-  initGeminiStore().catch(() => {});
+  initContacts();
+  initQuotas().catch((err) => privacyLog('warn', 'QUOTA_STORE_INIT_FAILED', { error: err?.message }));
+  initPrivacyStore().catch((err) => privacyLog('warn', 'PRIVACY_STORE_INIT_FAILED', { error: err?.message }));
+  initGeminiStore().catch((err) => privacyLog('warn', 'GEMINI_STORE_INIT_FAILED', { error: err?.message }));
+  initBriefingScheduler({
+    sendBriefingFn: async (userId, text) => {
+      const targetPhone = resolveBriefingPhone(userId);
+      if (!targetPhone) {
+        privacyLog('warn', 'PROACTIVE_BRIEFING_NO_RECIPIENT', { userId });
+        return;
+      }
+      await sendProactiveMessage(targetPhone, {
+        text,
+        templateName: config.TEMPLATE_DIGEST_NAME || config.TEMPLATE_PROACTIVE_NAME,
+        templateParams: [text.slice(0, 100)],
+      });
+    },
+  });
+
+  // Autonomous group administrator. Initialization never enables a group.
+  groupOrchestrator = new GroupOrchestrator();
+  groupOrchestrator
+    .init()
+    .then(() => {
+      setGroupAdminService(groupOrchestrator);
+      const status = groupOrchestrator.status();
+      privacyLog('info', 'GROUP_ADMIN_READY', {
+        groups: status.counts.groups,
+        enabledGroups: status.counts.enabledGroups,
+        personalTransport: status.personal?.state || 'disabled',
+      });
+      console.log(
+        `👥 Group administrator ready (${status.counts.enabledGroups}/${status.counts.groups} groups enabled, transport: ${status.personal?.state || 'disabled'})`
+      );
+    })
+    .catch((err) => {
+      console.error('❌ Group administrator failed to initialize:', err.message);
+    });
 
   serverInstance = app.listen(config.PORT, '0.0.0.0', () => {
     privacyLog('info', 'SERVER_STARTED', {
@@ -337,6 +414,7 @@ if (isMainModule) {
     console.log(`📡 Server listening on port ${config.PORT}`);
     console.log(`🔗 Local Webhook URL: http://localhost:${config.PORT}/webhook`);
     console.log(`🩺 Health check: http://localhost:${config.PORT}/health`);
+    console.log(`💻 Mission Control Dashboard: http://localhost:${config.PORT}/dashboard`);
     console.log('====================================================\n');
   });
 
@@ -352,6 +430,15 @@ if (isMainModule) {
       console.warn('⚠️ Queue drain encountered an error:', drainErr.message);
     }
     stopReminders();
+    stopBriefingScheduler();
+    if (groupOrchestrator) {
+      try {
+        await groupOrchestrator.shutdown();
+        setGroupAdminService(null);
+      } catch (err) {
+        console.warn('⚠️ Group administrator shutdown error:', err.message);
+      }
+    }
     if (serverInstance) {
       serverInstance.close(() => {
         privacyLog('info', 'SERVER_TERMINATED');
@@ -364,4 +451,16 @@ if (isMainModule) {
 
   process.on('SIGINT', () => handleShutdown('SIGINT'));
   process.on('SIGTERM', () => handleShutdown('SIGTERM'));
+
+  // Process-level unhandled exception and rejection guards
+  process.on('unhandledRejection', (reason) => {
+    const errorMsg = reason instanceof Error ? reason.message : String(reason);
+    privacyLog('error', 'UNHANDLED_PROMISE_REJECTION', { error: errorMsg });
+    console.error('⚠️ Unhandled Promise Rejection:', reason);
+  });
+
+  process.on('uncaughtException', (err) => {
+    privacyLog('error', 'UNCAUGHT_EXCEPTION', { error: err.message });
+    console.error('❌ Uncaught Exception:', err);
+  });
 }

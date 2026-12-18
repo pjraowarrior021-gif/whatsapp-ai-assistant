@@ -178,3 +178,102 @@ test('WhatsApp Interactive: sendWhatsAppList constructs list payload', async () 
   assert.strictEqual(res.success, true);
   assert.ok(res.messageId);
 });
+
+test('WhatsApp Video: sendWhatsAppVideo validates inputs, size cap, and handles test bypass', async () => {
+  const { sendWhatsAppVideo } = await import('../src/whatsapp.js');
+
+  // 1. Missing parameters
+  const errRes = await sendWhatsAppVideo('', '');
+  assert.strictEqual(errRes.success, false);
+
+  // 2. Oversize video check (> 16MB)
+  const hugeBuffer = Buffer.alloc(17 * 1024 * 1024);
+  // Send with non-simulated number to verify the size guard
+  const oversizeRes = await sendWhatsAppVideo('911234567890', hugeBuffer);
+  assert.strictEqual(oversizeRes.success, false);
+  assert.ok(oversizeRes.error.includes('16MB'));
+
+  // 3. Test recipient simulation with buffer
+  const validBuffer = Buffer.from('mock_video_bytes');
+  const simBufferRes = await sendWhatsAppVideo('910000000000', validBuffer, 'Test video caption');
+  assert.strictEqual(simBufferRes.success, true);
+  assert.ok(simBufferRes.messageId.startsWith('sim_test_vid_'));
+
+  // 4. Test recipient simulation with URL string
+  const simUrlRes = await sendWhatsAppVideo('910000000000', 'https://example.com/video.mp4', 'Test caption');
+  assert.strictEqual(simUrlRes.success, true);
+  assert.ok(simUrlRes.messageId.startsWith('sim_test_vid_'));
+});
+
+test('WhatsApp Typing & Read Receipt: markMessageAsRead and sendWhatsAppTypingIndicator', async () => {
+  const { markMessageAsRead, sendWhatsAppTypingIndicator } = await import('../src/whatsapp.js');
+
+  // 1. Missing messageId returns false
+  const emptyRes = await markMessageAsRead('');
+  assert.strictEqual(emptyRes, false);
+
+  const nullRes = await markMessageAsRead(null);
+  assert.strictEqual(nullRes, false);
+
+  // 2. Intercept fetch to verify correct JSON payload with typing_indicator
+  const originalFetch = globalThis.fetch;
+  const capturedRequests = [];
+
+  globalThis.fetch = async (url, options) => {
+    capturedRequests.push({ url, options, body: JSON.parse(options.body) });
+    return { ok: true, json: async () => ({ success: true }) };
+  };
+
+  try {
+    // 3. sendWhatsAppTypingIndicator sends status: 'read' and typing_indicator: { type: 'text' }
+    const res1 = await sendWhatsAppTypingIndicator('wamid.test_typing_123');
+    assert.strictEqual(res1, true);
+    assert.strictEqual(capturedRequests.length, 1);
+    assert.strictEqual(capturedRequests[0].body.messaging_product, 'whatsapp');
+    assert.strictEqual(capturedRequests[0].body.status, 'read');
+    assert.strictEqual(capturedRequests[0].body.message_id, 'wamid.test_typing_123');
+    assert.deepStrictEqual(capturedRequests[0].body.typing_indicator, { type: 'text' });
+
+    // 4. markMessageAsRead with options.typing = false omits typing_indicator
+    const res2 = await markMessageAsRead('wamid.test_notyping_456', { typing: false });
+    assert.strictEqual(res2, true);
+    assert.strictEqual(capturedRequests.length, 2);
+    assert.strictEqual(capturedRequests[1].body.message_id, 'wamid.test_notyping_456');
+    assert.strictEqual(capturedRequests[1].body.typing_indicator, undefined);
+
+    // 5. Fallback retry when Meta API rejects typing_indicator
+    let callCount = 0;
+    globalThis.fetch = async (url, options) => {
+      callCount++;
+      const body = JSON.parse(options.body);
+      if (body.typing_indicator) {
+        return { ok: false, status: 400 };
+      }
+      return { ok: true, status: 200, json: async () => ({ success: true }) };
+    };
+
+    const res3 = await sendWhatsAppTypingIndicator('wamid.test_fallback_789');
+    assert.strictEqual(res3, true);
+    assert.strictEqual(callCount, 2, 'Should fall back and retry without typing_indicator');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('WhatsApp Reaction: sendWhatsAppReaction constructs valid reaction payload', async () => {
+  const { sendWhatsAppReaction } = await import('../src/whatsapp.js');
+
+  // Test mode simulation
+  const simRes = await sendWhatsAppReaction('910000000000', 'wamid.12345', '🎨');
+  assert.strictEqual(simRes.success, true);
+  assert.ok(simRes.messageId.startsWith('sim_react_'));
+
+  // Clearing reaction with empty string
+  const clearRes = await sendWhatsAppReaction('910000000000', 'wamid.12345', '');
+  assert.strictEqual(clearRes.success, true);
+  assert.ok(clearRes.messageId.startsWith('sim_react_'));
+
+  // Missing messageId rejects
+  const failRes = await sendWhatsAppReaction('910000000000', '', '🎨');
+  assert.strictEqual(failRes.success, false);
+});
