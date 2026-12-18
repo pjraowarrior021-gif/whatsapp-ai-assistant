@@ -1,6 +1,8 @@
 import express from 'express';
 import crypto from 'crypto';
 import { config, normalizePhoneNumber } from './config.js';
+import { getGroupAdminService } from './group-admin/registry.js';
+import { envelopeFromCloudMessage, cloudGroupEventFromChange } from './transports/cloud-api.js';
 import {
   isAuthorized,
   getAnonymizedId,
@@ -8,52 +10,49 @@ import {
   privacyLog,
   getConversation,
   saveTurn,
-  resetConversation,
-  deleteUserData,
-  getPrivacyDisclosure,
   checkUserRateLimit,
   rememberMessage,
   getRememberedMessage,
   isVoiceReplyEnabled,
-  setVoiceReplyEnabled,
 } from './privacy.js';
-import {
-  generateAIResponse,
-  getActiveModel,
-  setActiveModel,
-  isSearchGroundingEnabled,
-  setSearchGrounding,
-  getPersona,
-  setPersona,
-  listPersonas,
-  uploadGeminiFileInMemory,
-  deleteGeminiFile,
-} from './gemini.js';
+import { generateAIResponse, getActiveModel, uploadGeminiFileInMemory, deleteGeminiFile } from './gemini.js';
 import { isDocumentSupported, resolveDocumentMime, extractDocumentContent } from './document.js';
 import {
   sendWhatsAppMessage,
-  sendWhatsAppImage,
   sendWhatsAppAudio,
   sendWhatsAppButtons,
   markMessageAsRead,
   getMediaUrl,
   downloadMediaInMemory,
 } from './whatsapp.js';
-import { parseImagePrompt, parseImagePromptOptions, generateImageUrl, generateCleanImage } from './image-gen.js';
-import { scheduleReminder, listReminders, deleteReminder } from './reminders.js';
-import { addTodo, listTodos, markTodoDone, clearCompletedTodos } from './todos.js';
-import { extractUrl, fetchAndExtractArticle } from './web-scraper.js';
-import { extractYouTubeVideoId, fetchYouTubeVideoData, buildYouTubeAiPrompt } from './youtube.js';
+import { processImageReaction } from './image-gen.js';
+import { deleteReminder, snoozeReminder, completeReminder } from './reminders.js';
+import {
+  saveUserLocation,
+  getUserLocation,
+  searchNearbyPlaces,
+  formatPlacesSummary,
+  LOCATION_CATEGORIES,
+} from './location.js';
 import { synthesizeSpeech } from './tts.js';
-import { checkAndIncrementUserQuota, recordGeminiDailyUsage, getUserQuotaReport } from './quota.js';
+import { checkAndIncrementUserQuota, recordGeminiDailyUsage } from './quota.js';
 import { recordMessageMetric, recordErrorMetric, recordMediaBytes, recordGeminiMetric } from './metrics.js';
 import { messageQueue } from './queue.js';
-import { handleLanguageCommand } from './language.js';
-import { handleMemoryCommand } from './memory.js';
-import { exportUserData } from './export.js';
+import { addAutoMemoryFact } from './memory.js';
+import { autoLearnFromTurn, extractDeterministicFacts } from './auto-learner.js';
+import { getContact, isPrimaryAdmin, getPrimaryAdminNumber, maskPhoneNumber } from './contacts.js';
+import { dispatchBuiltInCommand } from './handlers/command-handler.js';
+import { resolveUrlPrompt } from './handlers/link-handler.js';
 
 export { messageQueue };
 export const webhookRouter = express.Router();
+
+import { store } from './store/index.js';
+import { transcribeAudioBuffer } from './stt.js';
+import { getPendingApproval, resolveApproval, isHumanHandoffActive, setHumanHandoff } from './approval.js';
+import { recordLastInboundInteraction } from './templates.js';
+import { evaluateInputGuardrails } from './guardrails.js';
+import { applyContextualReaction } from './reactions.js';
 
 // Mount JSON body parser (with raw buffer capture for HMAC) and URL-encoded parser strictly on /webhook
 webhookRouter.use(
@@ -69,6 +68,37 @@ webhookRouter.use(express.urlencoded({ extended: true }));
 // In-Memory cache for message deduplication (messageId -> timestamp)
 const processedMessageIds = new Map();
 const DEDUP_TTL_MS = 5 * 60 * 1000; // 5 minutes
+
+/**
+ * Checks whether a message ID has already been processed using Redis / Store with in-memory fallback.
+ * @param {string} messageId
+ * @returns {Promise<boolean>}
+ */
+export async function isMessageProcessed(messageId) {
+  if (!messageId) return false;
+  try {
+    const exists = await store.get(`dedup:msg:${messageId}`);
+    if (exists) return true;
+  } catch {
+    // Fallback to in-memory cache
+  }
+  return processedMessageIds.has(messageId);
+}
+
+/**
+ * Marks a message ID as processed in Redis / Store (5-minute TTL) and local memory.
+ * @param {string} messageId
+ * @returns {Promise<void>}
+ */
+export async function markMessageProcessed(messageId) {
+  if (!messageId) return;
+  processedMessageIds.set(messageId, Date.now());
+  try {
+    await store.set(`dedup:msg:${messageId}`, Date.now(), 300);
+  } catch {
+    // In-memory fallback already set
+  }
+}
 
 /**
  * Periodically purge stale deduplication entries
@@ -138,7 +168,8 @@ webhookRouter.get('/', (req, res) => {
         crypto.timingSafeEqual(expectedBuffer, receivedBuffer)
       ) {
         privacyLog('info', 'WEBHOOK_VERIFICATION_SUCCESS');
-        return res.status(200).send(challenge);
+        const safeChallenge = String(challenge || '').replace(/[^\w-]/g, '');
+        return res.status(200).type('text/plain').send(safeChallenge);
       }
     }
     privacyLog('warn', 'WEBHOOK_VERIFICATION_FAILED', {
@@ -189,21 +220,46 @@ webhookRouter.post('/', async (req, res) => {
         const value = change.value;
         if (!value) continue;
 
-        // If status update (delivered/read receipt), log lightly and skip
+        // If status update (delivered/read receipt), log lightly and skip (log errors on delivery failure)
         if (value.statuses) {
-          privacyLog('debug', 'STATUS_RECEIPT_RECEIVED', {
+          const s = value.statuses[0];
+          privacyLog(s?.status === 'failed' ? 'error' : 'debug', 'STATUS_RECEIPT_RECEIVED', {
             requestId,
-            status: value.statuses[0]?.status,
+            status: s?.status,
+            messageId: s?.id,
+            errors: s?.errors,
           });
           continue;
         }
 
         const messages = value.messages;
         if (!messages || !Array.isArray(messages) || messages.length === 0) {
+          // Groups API metadata webhooks (create/delete/participants/settings/
+          // suspension) carry `value.groups` instead of `value.messages`.
+          const groupEvent = cloudGroupEventFromChange(change);
+          if (groupEvent) {
+            const groupAdmin = getGroupAdminService();
+            if (groupAdmin?.initialized && typeof groupAdmin.handleCloudGroupEvent === 'function') {
+              const result = await groupAdmin.handleCloudGroupEvent(groupEvent);
+              privacyLog('debug', 'CLOUD_GROUP_EVENT', {
+                requestId,
+                field: groupEvent.field,
+                processed: result.processed,
+              });
+            }
+          }
           continue;
         }
 
         for (const message of messages) {
+          if (message.id && (await isMessageProcessed(message.id))) {
+            privacyLog('debug', 'DUPLICATE_WEBHOOK_MESSAGE_DROPPED_EARLY', {
+              requestId,
+              id: message.id,
+            });
+            continue;
+          }
+
           privacyLog('info', 'ENQUEUEING_INCOMING_MESSAGE', {
             requestId,
             id: message.id,
@@ -212,6 +268,7 @@ webhookRouter.post('/', async (req, res) => {
           });
           messageQueue.push({
             message,
+            contacts: Array.isArray(value.contacts) ? value.contacts : [],
             requestId,
             to: message.from,
             anonId: getAnonymizedId(message.from),
@@ -264,9 +321,12 @@ export function normalizeCommand(text, hasMedia = false) {
     cmd_language: '/language',
     cmd_memory: '/memory',
     cmd_export: '/export',
+    cmd_briefing: '/briefing',
     cmd_img_lion: '/image a majestic male lion in a thunderstorm --photo',
     cmd_img_wall: '/image a neon cyberpunk alleyway in Tokyo rain --wallpaper',
     cmd_img_anime: '/image a girl reading in an enchanted sunlit library --anime',
+    cmd_vid_drone: '/video a futuristic cybernetic drone racing through neon canyons --drone --wide',
+    cmd_vid_nature: '/video waves gently lapping against a bioluminescent beach at twilight --slowmo',
   };
   if (buttonMap[lower]) {
     return buttonMap[lower];
@@ -304,6 +364,11 @@ export function normalizeCommand(text, hasMedia = false) {
     language: '/language',
     memory: '/memory',
     export: '/export',
+    briefing: '/briefing',
+    c: '/c',
+    'c list': '/c',
+    contacts: '/contacts',
+    'contact list': '/contacts',
   };
   if (exactMap[lower]) {
     return exactMap[lower];
@@ -319,8 +384,18 @@ export function normalizeCommand(text, hasMedia = false) {
     'image ',
     'draw ',
     'imagine ',
+    'video ',
+    'vid ',
+    'animate ',
+    'motion ',
     'language ',
     'memory ',
+    'briefing ',
+    's ',
+    'c ',
+    'send ',
+    'contact ',
+    'msg ',
   ];
   for (const prefix of prefixes) {
     if (lower.startsWith(prefix)) {
@@ -336,26 +411,151 @@ export function normalizeCommand(text, hasMedia = false) {
  * @param {object} message - WhatsApp message payload object
  * @param {string} requestId - Traceable request identifier
  */
-export async function handleIncomingMessage(message, requestId = crypto.randomUUID()) {
+export async function handleIncomingMessage(message, requestId = crypto.randomUUID(), contacts = []) {
   const messageId = message.id;
   const from = message.from;
   const messageType = message.type;
-  const isGroup = Boolean(from && (from.includes('@g.us') || from.includes('-group') || message.author));
+  const isGroup = Boolean(
+    message.group_id || (from && (from.includes('@g.us') || from.includes('-group') || message.author))
+  );
   const senderPhone = message.author || from;
   const anonId = getAnonymizedId(senderPhone);
 
+  // Record inbound interaction timestamp for 24-hour session window tracking
+  if (senderPhone) {
+    await recordLastInboundInteraction(senderPhone);
+  }
+
   // 1. Deduplication Check
-  if (messageId && processedMessageIds.has(messageId)) {
+  if (messageId && (await isMessageProcessed(messageId))) {
     privacyLog('debug', 'DUPLICATE_MESSAGE_SKIPPED', { requestId, user: anonId });
     return;
   }
   if (messageId) {
-    processedMessageIds.set(messageId, Date.now());
+    await markMessageProcessed(messageId);
+  }
+
+  // 1a. Autonomous group administrator. Once initialized, it is the ONLY path
+  // for group messages: disabled groups must never fall through to the legacy
+  // prefix pipeline, otherwise a disabled group could still trigger AI.
+  if (isGroup) {
+    const groupAdmin = getGroupAdminService();
+    if (groupAdmin?.initialized) {
+      const envelope = envelopeFromCloudMessage(message, contacts);
+      if (envelope) {
+        const result = await groupAdmin.handleInbound(envelope);
+        privacyLog('debug', 'GROUP_ADMIN_DISPATCH', { requestId, reason: result.reason, handled: result.handled });
+      }
+      return;
+    }
+  }
+
+  // 1a. Human Handoff Check (if active, pause bot automation unless resumed)
+  if (senderPhone && (await isHumanHandoffActive(senderPhone))) {
+    const rawCheck = String(message.text?.body || message.interactive?.button_reply?.id || '')
+      .trim()
+      .toLowerCase();
+    if (rawCheck === '/bot' || rawCheck === '/resume' || rawCheck === 'resume') {
+      await setHumanHandoff(senderPhone, false);
+      await sendWhatsAppMessage(from, '🤖 *AI Assistant Resumed:* Bot automation is now active.');
+      return;
+    }
+    privacyLog('info', 'HUMAN_HANDOFF_PASSED_TO_OPERATOR', { requestId, user: anonId });
+    return;
+  }
+
+  // 1b. Check Pending Action Approval
+  if (senderPhone) {
+    const pending = await getPendingApproval(senderPhone);
+    if (pending) {
+      const userReply =
+        message.text?.body?.trim() ||
+        message.interactive?.button_reply?.id ||
+        message.interactive?.list_reply?.id ||
+        '';
+      if (userReply) {
+        const resolution = await resolveApproval(senderPhone, userReply);
+        if (resolution.resolved) {
+          if (resolution.approved) {
+            if (resolution.action?.type === 'delete_reminder' && resolution.action?.payload?.reminderId) {
+              deleteReminder(resolution.action.payload.reminderId);
+            }
+            await sendWhatsAppMessage(from, resolution.message || '✅ Action confirmed.');
+            if (message?.id) {
+              applyContextualReaction(from, message.id, '', { action: 'approval_granted' }).catch((err) =>
+                privacyLog('debug', 'APPROVAL_REACTION_FAILED', { error: err?.message })
+              );
+            }
+          } else {
+            await sendWhatsAppMessage(from, resolution.message || '❌ Action cancelled.');
+            if (message?.id) {
+              applyContextualReaction(from, message.id, '', { action: 'approval_denied' }).catch((err) =>
+                privacyLog('debug', 'APPROVAL_REACTION_FAILED', { error: err?.message })
+              );
+            }
+          }
+          return;
+        } else if (resolution.hasPending) {
+          await sendWhatsAppMessage(from, resolution.message);
+          return;
+        }
+      }
+    }
+  }
+
+  // 1c. Fast-path Interactive Action Buttons (Reminders & Location Quick Filters)
+  const interactiveButtonId =
+    message.interactive?.button_reply?.id ||
+    (typeof message.text?.body === 'string' &&
+    (message.text.body.startsWith('rem_') || message.text.body.startsWith('loc_cat_'))
+      ? message.text.body
+      : '');
+
+  if (interactiveButtonId) {
+    if (interactiveButtonId.startsWith('rem_done_')) {
+      const remId = interactiveButtonId.replace('rem_done_', '');
+      const res = completeReminder(remId);
+      await sendWhatsAppMessage(from, res.message || '✅ Marked reminder as done!');
+      return;
+    }
+    if (interactiveButtonId.startsWith('rem_snooze_')) {
+      const remId = interactiveButtonId.replace('rem_snooze_', '');
+      const res = snoozeReminder(remId, 15);
+      await sendWhatsAppMessage(from, res.message || '⏱️ Snoozed reminder for 15 minutes.');
+      return;
+    }
+    if (interactiveButtonId.startsWith('rem_dismiss_')) {
+      const remId = interactiveButtonId.replace('rem_dismiss_', '');
+      const res = completeReminder(remId);
+      await sendWhatsAppMessage(from, res.message || '❌ Reminder dismissed.');
+      return;
+    }
+    if (interactiveButtonId.startsWith('loc_cat_')) {
+      const catKey = interactiveButtonId.replace('loc_cat_', '');
+      const userLoc = await getUserLocation(from);
+      if (userLoc) {
+        const places = await searchNearbyPlaces({
+          latitude: userLoc.latitude,
+          longitude: userLoc.longitude,
+          category: catKey,
+        });
+        const catInfo = LOCATION_CATEGORIES[catKey];
+        const card = formatPlacesSummary(places, `📍 Nearby ${catInfo?.label || 'Places'}`);
+        await sendWhatsAppMessage(from, card);
+        return;
+      }
+    }
   }
 
   // 1b. Fast-path unhandled message types
   if (messageType === 'reaction') {
-    privacyLog('debug', 'REACTION_SKIPPED', { requestId, user: anonId });
+    const reactionObj = message.reaction;
+    const emoji = reactionObj?.emoji;
+    const targetMsgId = reactionObj?.message_id;
+    if (emoji && anonId) {
+      processImageReaction(anonId, emoji, targetMsgId);
+    }
+    privacyLog('debug', 'REACTION_PROCESSED', { requestId, user: anonId, emoji, targetMsgId });
     return;
   }
   if (messageType === 'sticker') {
@@ -412,7 +612,7 @@ export async function handleIncomingMessage(message, requestId = crypto.randomUU
 
   // 3. Mark message as read (blue ticks)
   if (messageId) {
-    markMessageAsRead(messageId).catch(() => {});
+    markMessageAsRead(messageId).catch((err) => privacyLog('debug', 'MARK_READ_FAILED', { error: err?.message }));
   }
 
   // 4. Per-User Sliding-Window Rate Limit Guard
@@ -425,6 +625,37 @@ export async function handleIncomingMessage(message, requestId = crypto.randomUU
       '⏳ *Rate Limit Notice:*\nYou are sending messages too quickly. Please wait a moment before sending another request.'
     );
     return;
+  }
+
+  // 4b. Contact Message Relay to Administrator
+  const fromNormalized = normalizePhoneNumber(from);
+  const contactInfo = getContact(fromNormalized);
+  const isAdminSender = isPrimaryAdmin(from);
+
+  if (contactInfo && !isAdminSender && !contactInfo.allowAiChat) {
+    const adminPhone = getPrimaryAdminNumber();
+    if (adminPhone) {
+      privacyLog('info', 'CONTACT_REPLY_RELAYED_TO_ADMIN', {
+        contactAlias: contactInfo.alias,
+      });
+
+      const contactLabel = contactInfo.name || contactInfo.alias;
+      const relayMessage = [
+        `📬 *Reply from ${contactLabel}* (${maskPhoneNumber(fromNormalized)}):`,
+        '',
+        `"${rawText || '(attachment/media)'}"`,
+        '',
+        `_💡 To reply:_ \`/s ${contactInfo.alias} <your message>\``,
+      ].join('\n');
+
+      await sendWhatsAppMessage(adminPhone, relayMessage);
+      await sendWhatsAppMessage(
+        from,
+        '✅ Your message was forwarded to the administrator. They will get back to you shortly.'
+      );
+      recordMessageMetric('contact_relay', 'success');
+      return;
+    }
   }
 
   // 5. Daily Quota Guard (Per-User and Global Gemini Budget)
@@ -492,6 +723,10 @@ export async function handleIncomingMessage(message, requestId = crypto.randomUU
     const lng = loc.longitude;
     const locName = loc.name ? loc.name.trim() : '';
     const address = loc.address ? loc.address.trim() : '';
+
+    if (lat !== undefined && lng !== undefined) {
+      await saveUserLocation(from, { latitude: lat, longitude: lng, name: locName, address });
+    }
 
     const locParts = [];
     if (lat !== undefined && lng !== undefined) locParts.push(`Coordinates: ${lat}, ${lng}`);
@@ -569,6 +804,21 @@ export async function handleIncomingMessage(message, requestId = crypto.randomUU
       mimeType: normalizeAudioMime(mediaMeta.mimeType || audioObj?.mime_type),
       data: downloaded.base64,
     };
+
+    // Inbound Speech-to-Text transcription
+    try {
+      const stt = await transcribeAudioBuffer(downloaded.buffer, mediaPart.mimeType);
+      if (stt.success && stt.text) {
+        rawText = stt.text;
+        privacyLog('info', 'VOICE_NOTE_TRANSCRIBED', {
+          requestId,
+          user: anonId,
+          charLength: rawText.length,
+        });
+      }
+    } catch (sttErr) {
+      privacyLog('warn', 'VOICE_NOTE_STT_FAILED', { error: sttErr.message });
+    }
   } else if (messageType === 'document') {
     const docObj = message.document;
     rawText = docObj?.caption?.trim() || '';
@@ -709,350 +959,40 @@ export async function handleIncomingMessage(message, requestId = crypto.randomUU
     isQuotedReply: Boolean(quotedContextPrefix),
   });
 
+  // 8b. Topic & Compliance Guardrails
+  if (rawText && !mediaPart) {
+    const guardrail = evaluateInputGuardrails(rawText, { anonId, from });
+    if (!guardrail.allowed) {
+      await sendWhatsAppMessage(from, guardrail.policyNotice || '🛡️ Request blocked by compliance policy.');
+      return;
+    }
+  }
+
+  // 8c. Human Handoff toggle command
+  const lowerHandoffCmd = (rawText || '').trim().toLowerCase();
+  if (lowerHandoffCmd === '/human' || lowerHandoffCmd === '/handoff') {
+    await setHumanHandoff(senderPhone, true, 'User requested human operator');
+    await sendWhatsAppMessage(
+      from,
+      '👨‍💼 *Human Handoff Active:* An operator has been notified. Bot automation is now paused for this chat. Send */bot* or */resume* at any time to re-activate the AI assistant.'
+    );
+    return;
+  }
+
   // 9. Command Handlers & Normalization (supports slash commands, slashless inputs, and interactive buttons)
   const effectiveCommand = normalizeCommand(rawText, Boolean(mediaPart));
-
-  // 9a. Image Generation
-  const imagePrompt = !mediaPart ? parseImagePrompt(effectiveCommand || rawText) : null;
-  if (imagePrompt) {
-    const parsedOptions = parseImagePromptOptions(imagePrompt);
-    privacyLog('info', 'IMAGE_GENERATION_REQUESTED', {
-      requestId,
-      user: anonId,
-      promptLength: parsedOptions.prompt.length,
-      model: parsedOptions.model,
-      dimensions: `${parsedOptions.width}x${parsedOptions.height}`,
-    });
-
-    const cleanImage = await generateCleanImage(imagePrompt);
-    const modelBadge = parsedOptions.model === 'turbo' ? '⚡ SDXL-Turbo (Fast)' : '✨ FLUX.1 (HD)';
-    const dimBadge = `${parsedOptions.width}x${parsedOptions.height}`;
-    const caption = [
-      `🎨 *AI Generated Image* (${modelBadge})`,
-      `📐 _Size:_ ${dimBadge}`,
-      ``,
-      `_Prompt:_ "${parsedOptions.prompt}"`,
-    ].join('\n');
-
-    const result = cleanImage
-      ? await sendWhatsAppImage(from, cleanImage, caption)
-      : await sendWhatsAppImage(from, generateImageUrl(imagePrompt, parsedOptions).imageUrl, caption);
-
-    if (result.success) {
-      saveTurn(anonId, rawText, `[Generated and sent image: ${parsedOptions.prompt}]`);
-      recordMessageMetric('image_gen', 'success');
-    } else {
-      recordErrorMetric('image_gen');
-      await sendWhatsAppMessage(
-        from,
-        `⚠️ *Image Generation Notice:*\nCould not deliver generated image: ${result.error || 'Server error'}. Please try again.`
-      );
-    }
-    return;
-  }
-
-  // 9b. Help Manual
-  if (!mediaPart && (effectiveCommand === '/help' || effectiveCommand === 'help')) {
-    const helpMessage = [
-      `🤖 *Personal WhatsApp AI Assistant (Gemini)*`,
-      ``,
-      `*Available Commands:*`,
-      `• */help* - Display this help manual`,
-      `• */image <prompt>* or */draw <prompt>* - Generate AI artwork (FLUX.1 HD)`,
-      `  _Options: \`--fast\` (1.5s draft), \`--wallpaper\` (phone 9:16), \`--wide\` (16:9), \`--anime\`, \`--photo\`, \`--raw\`_`,
-      `• */todo <task>* - Add item to your quick to-do list`,
-      `• */todos* - List your active to-dos`,
-      `• */done <id>* - Mark a task completed`,
-      `• */clear_todos* - Clear all completed tasks`,
-      `• */persona [name]* - Switch persona (coder, tutor, executive, default)`,
-      `• */voice on* | */voice off* - Toggle voice audio replies`,
-      `• */remind <time> <task>* - Schedule an automated reminder`,
-      `• */reminders* - List your active reminders`,
-      `• */remind delete <id>* - Cancel a reminder`,
-      `• */search on* | */search off* - Toggle Google Search grounding`,
-      `• */usage* - Check your daily request quota`,
-      `• */status* - Check system health and current model`,
-      `• */model <name>* - Switch Gemini model (e.g. \`/model gemini-3.5-flash-lite\`)`,
-      `• */reset* - Clear conversation context`,
-      `• */delete* or */forget* - Purge all temporary session data`,
-      `• */privacy* - View architecture & privacy disclosure`,
-      ``,
-      `*Multimodal Capabilities:*`,
-      `• 🔗 *Webpage Summaries:* Send any article or webpage URL for 3-5 bullet point takeaways.`,
-      `• ▶️ *YouTube Summaries:* Paste any YouTube or Shorts link for key takeaways & topic timestamps.`,
-      `• 📍 *Location Intelligence:* Share a location pin for local snapshot, weather, and top spots.`,
-      `• 📸 *Photos & Images:* Send screenshots, diagrams, or math problems for instant analysis.`,
-      `• 🎙️ *Voice Notes:* Send audio voice notes for automatic transcription and answers.`,
-      `• 📄 *Documents:* Upload PDF, TXT, or CSV files for summaries and analysis.`,
-      `• 💬 *Quoted Replies:* Reply directly to previous messages to maintain context.`,
-      ``,
-      `*Privacy Guardrails:*`,
-      `• All chat history is held in volatile RAM (${config.SESSION_TIMEOUT_MINUTES}m idle timeout).`,
-      `• *Zero conversations or images are saved to disk.*`,
-    ].join('\n');
-
-    await sendWhatsAppMessage(from, helpMessage);
-    await sendWhatsAppButtons(from, '⚡ *Quick Actions:*', [
-      { id: 'cmd_status', title: 'Status' },
-      { id: 'cmd_todos', title: 'To-Dos' },
-      { id: 'cmd_reset', title: 'Clear History' },
-    ]);
-    recordMessageMetric('command', 'success');
-    return;
-  }
-
-  // 9c. Memory Reset
-  if (effectiveCommand === '/reset') {
-    resetConversation(anonId);
-    await sendWhatsAppMessage(
-      from,
-      `🧹 *Conversation Context Cleared!*\nYour previous chat memory has been reset. The next message starts a fresh conversation.`
-    );
-    recordMessageMetric('command', 'success');
-    return;
-  }
-
-  // 9d. Data Purge
-  if (effectiveCommand === '/delete' || effectiveCommand === '/forget') {
-    deleteUserData(anonId);
-    await sendWhatsAppMessage(
-      from,
-      `🗑️ *Data Purged:*\nAll temporary in-memory session data for your identifier has been completely wiped.`
-    );
-    recordMessageMetric('command', 'success');
-    return;
-  }
-
-  // 9e. Privacy Disclosure
-  if (effectiveCommand === '/privacy') {
-    await sendWhatsAppMessage(from, getPrivacyDisclosure());
-    recordMessageMetric('command', 'success');
-    return;
-  }
-
-  // 9f. System Status
-  if (effectiveCommand === '/status') {
-    const quota = getUserQuotaReport(anonId);
-    const searchStatus = isSearchGroundingEnabled() ? 'Enabled (Google Search)' : 'Disabled';
-    const statusMsg = [
-      `📊 *System Status:*`,
-      `• AI Model: *${getActiveModel()}*`,
-      `• Active Persona: *${getPersona(anonId)}*`,
-      `• Voice Replies: *${isVoiceReplyEnabled(anonId) ? 'Enabled' : 'Disabled'}*`,
-      `• Search Grounding: *${searchStatus}*`,
-      `• Remaining Daily Quota: *${quota.userMax - quota.userCount} / ${quota.userMax}*`,
-      `• Memory Mode: *Volatile RAM Only (Zero Disk Storage)*`,
-      `• Idle Session Timeout: *${config.SESSION_TIMEOUT_MINUTES} minutes*`,
-      `• Max Context Turns: *${config.MAX_CONTEXT_TURNS}*`,
-      `• Meta Webhook: *Active*`,
-      `• Transport Security: *HTTPS / TLS 1.3*`,
-    ].join('\n');
-    await sendWhatsAppButtons(from, statusMsg, [
-      { id: 'cmd_usage', title: 'Usage' },
-      { id: 'cmd_help', title: 'Help' },
-    ]);
-    recordMessageMetric('command', 'success');
-    return;
-  }
-
-  // 9g. Model Switch
-  if (effectiveCommand.startsWith('/model ')) {
-    const requestedModel = effectiveCommand.substring(7).trim();
-    if (requestedModel) {
-      setActiveModel(requestedModel);
-      await sendWhatsAppMessage(from, `🔄 *Model Switched:*\nActive model is now set to *${getActiveModel()}*.`);
-      recordMessageMetric('command', 'success');
-      return;
-    }
-  }
-
-  // 9h. Google Search Grounding Toggle
-  if (effectiveCommand === '/search on') {
-    setSearchGrounding(true);
-    await sendWhatsAppMessage(
-      from,
-      '🌐 *Google Search Grounding Enabled:*\nGemini will now retrieve live web information and append verified sources.'
-    );
-    recordMessageMetric('command', 'success');
-    return;
-  }
-  if (effectiveCommand === '/search off') {
-    setSearchGrounding(false);
-    await sendWhatsAppMessage(
-      from,
-      '🌐 *Google Search Grounding Disabled:*\nGemini will now respond using internal model knowledge.'
-    );
-    recordMessageMetric('command', 'success');
-    return;
-  }
-
-  // 9i. Usage & Quotas
-  if (effectiveCommand === '/usage') {
-    const quota = getUserQuotaReport(anonId);
-    const usageMsg = [
-      `📈 *Daily AI Request Usage:*`,
-      `• Your Requests Today: *${quota.userCount} / ${quota.userMax}*`,
-      `• Requests Remaining: *${quota.userMax - quota.userCount}*`,
-      `• Global System Requests: *${quota.geminiCount} / ${quota.geminiMax}*`,
-      `• Date (UTC): *${quota.dateUtc}*`,
-      `• Resets Daily At: *00:00 UTC*`,
-    ].join('\n');
-    await sendWhatsAppMessage(from, usageMsg);
-    recordMessageMetric('command', 'success');
-    return;
-  }
-
-  // 9j. Scheduled Reminders
-  if (effectiveCommand.startsWith('/remind ')) {
-    const remArgs = effectiveCommand.substring(8).trim();
-    if (remArgs.toLowerCase().startsWith('delete ')) {
-      const deleteId = remArgs.substring(7).trim();
-      const delResult = deleteReminder(anonId, deleteId);
-      await sendWhatsAppMessage(from, delResult.message);
-      return;
-    }
-
-    const parts = remArgs.split(/\s+/);
-    let whenStr = '';
-    let reminderText = '';
-
-    // Handle DD-MM-YYYY HH:MM two-token timestamp
-    if (parts.length >= 3 && /^\d{1,2}-\d{1,2}-\d{4}$/.test(parts[0]) && /^\d{1,2}:\d{2}$/.test(parts[1])) {
-      whenStr = `${parts[0]} ${parts[1]}`;
-      reminderText = parts.slice(2).join(' ');
-    } else {
-      whenStr = parts[0] || '';
-      reminderText = parts.slice(1).join(' ');
-    }
-
-    const schedResult = scheduleReminder(from, anonId, whenStr, reminderText);
-    await sendWhatsAppMessage(from, schedResult.message);
-    recordMessageMetric('reminder', schedResult.success ? 'success' : 'rejected');
-    return;
-  }
-
-  if (effectiveCommand === '/reminders') {
-    const listMsg = listReminders(anonId);
-    await sendWhatsAppMessage(from, listMsg);
-    recordMessageMetric('command', 'success');
-    return;
-  }
-
-  // 9k. Quick Notes & To-Do List Tracker
-  if (effectiveCommand.startsWith('/todo ')) {
-    const taskText = effectiveCommand.substring(6).trim();
-    const result = addTodo(anonId, taskText);
-    await sendWhatsAppMessage(from, result.message);
-    recordMessageMetric('todo', result.success ? 'success' : 'rejected');
-    return;
-  }
-
-  if (effectiveCommand === '/todos') {
-    const listMsg = listTodos(anonId);
-    await sendWhatsAppButtons(from, listMsg, [
-      { id: 'cmd_help', title: 'Help' },
-      { id: 'cmd_status', title: 'Status' },
-    ]);
-    recordMessageMetric('command', 'success');
-    return;
-  }
-
-  if (effectiveCommand.startsWith('/done ')) {
-    const todoId = effectiveCommand.substring(6).trim();
-    const result = markTodoDone(anonId, todoId);
-    await sendWhatsAppMessage(from, result.message);
-    recordMessageMetric('todo', result.success ? 'success' : 'rejected');
-    return;
-  }
-
-  if (effectiveCommand === '/clear_todos') {
-    const result = clearCompletedTodos(anonId);
-    await sendWhatsAppMessage(from, result.message);
-    recordMessageMetric('todo', 'success');
-    return;
-  }
-
-  // 9l. Custom Persona Switching
-  if (effectiveCommand === '/persona' || effectiveCommand.startsWith('/persona ')) {
-    const personaArg = effectiveCommand.length > 8 ? effectiveCommand.substring(8).trim().toLowerCase() : '';
-    if (!personaArg) {
-      const current = getPersona(anonId);
-      const personas = listPersonas();
-      const personaLines = Object.values(personas).map((p) => {
-        const marker = p.name === current ? ' *(Active)*' : '';
-        return `• */persona ${p.name}* - *${p.title}*${marker}\n  _${p.description}_`;
-      });
-      const msg = [
-        `🎭 *AI Personas:*`,
-        `Current Persona: *${current}*`,
-        ``,
-        ...personaLines,
-        ``,
-        `_Switch persona by sending e.g. \`/persona coder\` or \`/persona default\`._`,
-      ].join('\n');
-      await sendWhatsAppMessage(from, msg);
-    } else {
-      const result = setPersona(anonId, personaArg);
-      if (result.success) {
-        await sendWhatsAppMessage(
-          from,
-          `🎭 *Persona Switched to "${result.persona.name}":*\n_${result.persona.description}_`
-        );
-      } else {
-        await sendWhatsAppMessage(from, `⚠️ ${result.error}`);
-      }
-    }
-    recordMessageMetric('command', 'success');
-    return;
-  }
-
-  // 9m. Voice Note Replies Toggle
-  if (effectiveCommand === '/voice on') {
-    setVoiceReplyEnabled(anonId, true);
-    await sendWhatsAppMessage(
-      from,
-      '🎙️ *Voice Mode Enabled:*\nAssistant replies will now also be synthesized into audio voice messages.\nType */voice off* anytime to return to text-only.'
-    );
-    recordMessageMetric('command', 'success');
-    return;
-  }
-  if (effectiveCommand === '/voice off') {
-    setVoiceReplyEnabled(anonId, false);
-    await sendWhatsAppMessage(from, '💬 *Voice Mode Disabled:*\nAssistant replies will now be delivered as text only.');
-    recordMessageMetric('command', 'success');
-    return;
-  }
-  if (effectiveCommand === '/voice' || effectiveCommand === '/voice status') {
-    const isVoice = isVoiceReplyEnabled(anonId);
-    await sendWhatsAppMessage(
-      from,
-      `🎙️ *Voice Mode Status:* *${isVoice ? 'Enabled (Audio replies ON)' : 'Disabled (Text-only)'}*\n\n• Type */voice on* to receive voice audio replies.\n• Type */voice off* for text-only replies.\n• Or append \`--voice\` to any single message.`
-    );
-    recordMessageMetric('command', 'success');
-    return;
-  }
-
-  // 9n. Multilingual Language Selection
-  if (effectiveCommand === '/language' || effectiveCommand.startsWith('/language ')) {
-    const langArg = effectiveCommand.length > 9 ? effectiveCommand.substring(9).trim() : '';
-    const reply = await handleLanguageCommand(anonId, langArg);
-    await sendWhatsAppMessage(from, reply);
-    recordMessageMetric('command', 'success');
-    return;
-  }
-
-  // 9o. Long-Term Personal Memory
-  if (effectiveCommand === '/memory' || effectiveCommand.startsWith('/memory ')) {
-    const reply = await handleMemoryCommand(anonId, effectiveCommand);
-    await sendWhatsAppMessage(from, reply);
-    recordMessageMetric('command', 'success');
-    return;
-  }
-
-  // 9p. User Data Export
-  if (effectiveCommand === '/export' || effectiveCommand.startsWith('/export')) {
-    await exportUserData(from, anonId);
-    recordMessageMetric('command', 'success');
+  const commandHandled = await dispatchBuiltInCommand({
+    effectiveCommand,
+    rawText,
+    from,
+    anonId,
+    message,
+    mediaPart,
+    messageType,
+    messageId,
+    requestId,
+  });
+  if (commandHandled) {
     return;
   }
 
@@ -1072,72 +1012,37 @@ export async function handleIncomingMessage(message, requestId = crypto.randomUU
     });
   }
 
-  // Check for webpage/article link summarization
-  let articleHeader = null;
-  const foundUrl =
-    !mediaPart && messageType === 'text' && !cleanRawText.startsWith('/') ? extractUrl(cleanRawText) : null;
-
-  let effectivePrompt = sanitizedText;
-
-  if (foundUrl) {
-    const ytVideoId = extractYouTubeVideoId(foundUrl);
-    if (ytVideoId) {
-      const userPromptAside = sanitizedText.replace(foundUrl, '').trim();
-      const videoData = await fetchYouTubeVideoData(ytVideoId);
-
-      if (!videoData.ok) {
-        await sendWhatsAppMessage(
-          from,
-          `⚠️ *YouTube Error:* Could not load video details (${videoData.error || 'Video may be private, restricted, or unavailable'}).`
-        );
-        return;
-      }
-
-      effectivePrompt = buildYouTubeAiPrompt(videoData, userPromptAside);
-      articleHeader = {
-        title: `▶️ ${videoData.title} (${videoData.author})`,
-        url: videoData.url,
-      };
-      if (!videoData.hasTranscript) {
-        forceGrounding = true;
-      }
-    } else {
-      const article = await fetchAndExtractArticle(foundUrl);
-      if (!article.ok) {
-        if (article.reason === 'ssrf_blocked') {
-          await sendWhatsAppMessage(
-            from,
-            '⚠️ *Security Alert:* Access to internal, loopback, or private network addresses is blocked for security.'
-          );
-          return;
-        }
-        if (article.reason === 'too_large') {
-          await sendWhatsAppMessage(from, '⚠️ *Webpage Error:* Webpage content exceeds maximum allowed size (16MB).');
-          return;
-        }
-        if (article.reason === 'timeout') {
-          await sendWhatsAppMessage(
-            from,
-            '⚠️ *Webpage Error:* Webpage download timed out. Please verify the URL and try again.'
-          );
-          return;
-        }
-        await sendWhatsAppMessage(
-          from,
-          `⚠️ *Webpage Error:* Failed to fetch webpage content (${article.reason || 'Could not load URL'}).`
-        );
-        return;
-      }
-
-      const userPromptAside = sanitizedText.replace(foundUrl, '').trim();
-      if (userPromptAside) {
-        effectivePrompt = `The user shared this article: [${article.title || foundUrl}](${foundUrl})\n\nUser Question/Instruction: "${userPromptAside}"\n\nArticle Content:\n"""${article.text}"""`;
-      } else {
-        effectivePrompt = `Summarize this webpage clearly in 3-5 WhatsApp bullet points with key takeaways:\n\nTitle: ${article.title || 'Webpage'}\nURL: ${foundUrl}\n\nContent:\n"""${article.text}"""`;
-      }
-      articleHeader = { title: article.title || 'Webpage Summary', url: foundUrl };
+  // Fast Deterministic Learning: if user explicitly states a name, location, diet, or preference,
+  // learn it immediately so prompt context and response reflect it in this very turn!
+  if (messageType === 'text' && !cleanRawText.startsWith('/')) {
+    const immediateFacts = extractDeterministicFacts(sanitizedText);
+    for (const item of immediateFacts) {
+      await addAutoMemoryFact(anonId, item.fact, {
+        category: item.category,
+        confidence: item.confidence,
+      });
     }
-  } else if (locationSnapshotPrompt) {
+  }
+
+  // Check for webpage/article link summarization
+  const urlResult = await resolveUrlPrompt({
+    from,
+    sanitizedText,
+    cleanRawText,
+    mediaPart,
+    messageType,
+  });
+  if (urlResult.aborted) {
+    return;
+  }
+
+  const articleHeader = urlResult.articleHeader;
+  let effectivePrompt = urlResult.effectivePrompt;
+  if (urlResult.forceGrounding) {
+    forceGrounding = true;
+  }
+
+  if (locationSnapshotPrompt) {
     effectivePrompt = locationSnapshotPrompt;
   }
 
@@ -1191,9 +1096,31 @@ export async function handleIncomingMessage(message, requestId = crypto.randomUU
   await sendWhatsAppMessage(from, finalMessage);
   recordMessageMetric(messageType, 'success');
 
+  // 15a. Contextual Reaction: React authentically only when intent/sentiment warrants (gratitude, agreement, laughter, celebration)
+  // Queries, educational questions ("Explain in detail"), documents, and general text return null (clean messages)
+  if (message?.id) {
+    applyContextualReaction(from, message.id, sanitizedText || rawText).catch((err) =>
+      privacyLog('debug', 'CONTEXTUAL_REACTION_ERROR', { error: err?.message })
+    );
+  }
+
   // 15b. Cleanup temporary Gemini Files API upload if one was created
   if (mediaPart?.geminiFileName) {
-    deleteGeminiFile(mediaPart.geminiFileName).catch(() => {});
+    deleteGeminiFile(mediaPart.geminiFileName).catch((err) =>
+      privacyLog('debug', 'GEMINI_FILE_CLEANUP_FAILED', { error: err?.message })
+    );
+  }
+
+  // 15c. Post-response autonomous habit & workflow learning (0ms added user latency)
+  if (config.NODE_ENV !== 'test') {
+    autoLearnFromTurn({
+      anonId,
+      userMessage: sanitizedText,
+      assistantReply: aiResponse,
+      messageType,
+    }).catch((err) => {
+      privacyLog('debug', 'POST_TURN_AUTONOMOUS_LEARN_ERROR', { error: err.message });
+    });
   }
 
   // 16. Synthesize & Send Voice Note Audio Reply if requested
@@ -1213,6 +1140,6 @@ export async function handleIncomingMessage(message, requestId = crypto.randomUU
 }
 
 // Wire the in-process work queue to the incoming message handler
-messageQueue.setHandler(async ({ message, requestId }) => {
-  await handleIncomingMessage(message, requestId);
+messageQueue.setHandler(async ({ message, requestId, contacts }) => {
+  await handleIncomingMessage(message, requestId, contacts || []);
 });

@@ -11,11 +11,14 @@ async function runDiagnostics() {
   const summary = getSafeConfigSummary();
 
   console.log('📋 [1/3] Environment Configuration:');
+  const maskedPhoneId = summary.whatsapp.phoneNumberId
+    ? `***${String(summary.whatsapp.phoneNumberId).slice(-4)}`
+    : 'Not configured';
   console.log(`   • Port: ${summary.port}`);
   console.log(`   • Environment: ${summary.environment}`);
   console.log(`   • Gemini Model: ${summary.gemini.model}`);
   console.log(`   • Gemini API Key: ${summary.gemini.apiKeyMasked}`);
-  console.log(`   • WhatsApp Phone ID: ${summary.whatsapp.phoneNumberId}`);
+  console.log(`   • WhatsApp Phone ID: ${maskedPhoneId}`);
   console.log(`   • WhatsApp Token: ${summary.whatsapp.tokenMasked}`);
   console.log(`   • Webhook Verify Token: ${summary.whatsapp.hasVerifyToken ? 'Configured ✅' : 'Missing ❌'}`);
   console.log(
@@ -58,7 +61,7 @@ async function runDiagnostics() {
     console.log('   👉 Configure them from Meta for Developers -> WhatsApp -> API Setup.');
   } else if (config.WHATSAPP_PHONE_NUMBER_ID === '123456789012345') {
     console.log('   ❌ WHATSAPP_PHONE_NUMBER_ID is still the placeholder "123456789012345".');
-    console.log('   👉 Look at your Meta Developer Dashboard (App: PJ, App ID: 1782989792914336):');
+    console.log('   👉 In your Meta Developer Dashboard:');
     console.log('      Navigate to: WhatsApp -> API Setup');
     console.log('      Under "Step 1: Select phone numbers", find:');
     console.log('      "Phone number ID" (a ~15 digit number)');
@@ -71,9 +74,10 @@ async function runDiagnostics() {
       });
       const data = await res.json();
       if (res.ok) {
-        console.log(
-          `   ✅ WhatsApp API Token Verified: Connected to ${data.verified_name || data.display_phone_number || 'Phone ID'}`
-        );
+        const displayName =
+          data.verified_name ||
+          (data.display_phone_number ? `***${String(data.display_phone_number).slice(-4)}` : 'Phone ID');
+        console.log(`   ✅ WhatsApp API Token Verified: Connected to ${displayName}`);
       } else {
         console.log(`   ❌ WhatsApp Graph API check failed: [${data?.error?.code}] ${data?.error?.message}`);
       }

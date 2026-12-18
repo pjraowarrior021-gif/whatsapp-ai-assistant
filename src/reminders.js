@@ -9,12 +9,15 @@ import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import { config, normalizePhoneNumber } from './config.js';
 import { privacyLog } from './privacy.js';
-import { sendWhatsAppMessage } from './whatsapp.js';
+import { sendProactiveMessage, isWithinSessionWindow } from './templates.js';
+import { sendWhatsAppButtons } from './whatsapp.js';
+import { store } from './store/index.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const getDataDir = () => config.DATA_DIR || path.resolve(__dirname, '../.data');
 const getRemindersFile = () => path.join(getDataDir(), 'reminders.json');
+const REMINDERS_STORE_KEY = 'app:reminders:v1';
 
 const MAX_REMINDERS_PER_USER = 20;
 const MAX_REMINDER_TEXT_LENGTH = 500;
@@ -126,9 +129,23 @@ export function parseReminderTime(whenStr, now = new Date()) {
 }
 
 /**
- * Atomically writes current reminders to disk if persistence is enabled.
+ * Atomically writes current reminders to Redis (if enabled) and/or local disk.
  */
 function savePersistedReminders() {
+  const serializable = Array.from(activeReminders.values()).map((r) => ({
+    id: r.id,
+    anonId: r.anonId,
+    to: r.to,
+    text: r.text,
+    targetTimeMs: r.targetTimeMs,
+  }));
+
+  if (config.STATE_BACKEND === 'redis' && config.REDIS_URL) {
+    store.set(REMINDERS_STORE_KEY, serializable).catch((err) => {
+      privacyLog('warn', 'REMINDERS_REDIS_SAVE_FAILED', { error: err.message });
+    });
+  }
+
   if (!config.REMINDERS_PERSIST) return;
 
   try {
@@ -137,14 +154,6 @@ function savePersistedReminders() {
     if (!fs.existsSync(dataDir)) {
       fs.mkdirSync(dataDir, { recursive: true });
     }
-
-    const serializable = Array.from(activeReminders.values()).map((r) => ({
-      id: r.id,
-      anonId: r.anonId,
-      to: r.to,
-      text: r.text,
-      targetTimeMs: r.targetTimeMs,
-    }));
 
     const tmpPath = `${remindersFile}.${Date.now()}.tmp`;
     fs.writeFileSync(tmpPath, JSON.stringify(serializable, null, 2), 'utf-8');
@@ -155,9 +164,30 @@ function savePersistedReminders() {
 }
 
 /**
- * Loads reminders from disk on startup if persistence is enabled.
+ * Loads reminders from disk/Redis on startup if persistence is enabled.
  */
 function loadPersistedReminders() {
+  if (config.STATE_BACKEND === 'redis' && config.REDIS_URL) {
+    store
+      .get(REMINDERS_STORE_KEY)
+      .then((parsed) => {
+        if (!Array.isArray(parsed)) return;
+        let loaded = 0;
+        for (const item of parsed) {
+          if (item.id && item.targetTimeMs && item.text && item.to && !activeReminders.has(item.id)) {
+            scheduleTimer(item);
+            loaded++;
+          }
+        }
+        if (loaded > 0) {
+          privacyLog('info', 'REMINDERS_LOADED_FROM_REDIS', { count: loaded });
+        }
+      })
+      .catch((err) => {
+        privacyLog('warn', 'REMINDERS_REDIS_LOAD_FAILED', { error: err.message });
+      });
+  }
+
   if (!config.REMINDERS_PERSIST) return;
 
   try {
@@ -167,7 +197,7 @@ function loadPersistedReminders() {
       const parsed = JSON.parse(data);
       if (Array.isArray(parsed)) {
         for (const item of parsed) {
-          if (item.id && item.targetTimeMs && item.text && item.to) {
+          if (item.id && item.targetTimeMs && item.text && item.to && !activeReminders.has(item.id)) {
             scheduleTimer(item);
           }
         }
@@ -190,13 +220,32 @@ async function fireReminder(reminderId) {
   if (reminder.timerId) {
     clearTimeout(reminder.timerId);
   }
-  activeReminders.delete(reminderId);
+  reminder.fired = true;
+  reminder.firedAt = Date.now();
   savePersistedReminders();
 
   privacyLog('info', 'REMINDER_FIRED', { user: reminder.anonId, reminderId });
 
   const message = `⏰ *Reminder:*\n${reminder.text}`;
-  await sendWhatsAppMessage(reminder.to, message);
+  const buttons = [
+    { id: `rem_done_${reminder.id}`, title: '✅ Done' },
+    { id: `rem_snooze_${reminder.id}`, title: '⏱️ Snooze 15m' },
+    { id: `rem_dismiss_${reminder.id}`, title: '❌ Dismiss' },
+  ];
+
+  try {
+    if (await isWithinSessionWindow(reminder.to)) {
+      await sendWhatsAppButtons(reminder.to, message, buttons);
+    } else {
+      await sendProactiveMessage(reminder.to, {
+        text: message,
+        templateName: config.TEMPLATE_PROACTIVE_NAME || 'utility_reminder_notification',
+        templateParams: [reminder.text],
+      });
+    }
+  } catch (err) {
+    privacyLog('warn', 'REMINDER_DISPATCH_FAILED', { error: err.message });
+  }
 }
 
 /**
@@ -210,7 +259,9 @@ function scheduleTimer(reminder) {
   // If timer is within max 32-bit integer timeout (~24.8 days)
   if (delayMs < 2147483647) {
     reminder.timerId = setTimeout(() => {
-      fireReminder(reminder.id).catch(() => {});
+      fireReminder(reminder.id).catch((err) => {
+        privacyLog('warn', 'REMINDER_FIRE_FAILED', { reminderId: reminder.id, error: err?.message });
+      });
     }, delayMs);
 
     if (reminder.timerId && reminder.timerId.unref) {
@@ -365,13 +416,89 @@ export function deleteReminder(anonId, reminderId) {
 }
 
 /**
+ * Snoozes an active or recently fired reminder by a specified number of minutes.
+ *
+ * @param {string} reminderId
+ * @param {number} [minutes=15]
+ * @returns {{ success: boolean, message: string, reminder?: object }}
+ */
+export function snoozeReminder(reminderId, minutes = 15) {
+  if (!reminderId) {
+    return { success: false, message: 'Missing reminder ID to snooze.' };
+  }
+
+  const cleanId = reminderId.trim().toLowerCase();
+  const reminder = activeReminders.get(cleanId);
+  if (!reminder) {
+    return { success: false, message: `⚠️ *Reminder Not Found:* No active reminder with ID \`${cleanId}\`.` };
+  }
+
+  if (reminder.timerId) {
+    clearTimeout(reminder.timerId);
+  }
+
+  const newTargetMs = Date.now() + Math.max(1, minutes) * 60 * 1000;
+  reminder.targetTimeMs = newTargetMs;
+  reminder.fired = false;
+  reminder.firedAt = null;
+
+  scheduleTimer(reminder);
+  savePersistedReminders();
+
+  const formattedTime = formatReminderTime(newTargetMs, reminder.to);
+  privacyLog('info', 'REMINDER_SNOOZED', { reminderId: cleanId, minutes, newTargetTime: formattedTime });
+
+  return {
+    success: true,
+    reminder,
+    message: `⏱️ *Reminder Snoozed:* I will remind you again in ${minutes} minutes (${formattedTime}).`,
+  };
+}
+
+/**
+ * Marks a reminder as done/completed.
+ *
+ * @param {string} reminderId
+ * @returns {{ success: boolean, message: string }}
+ */
+export function completeReminder(reminderId) {
+  if (!reminderId) {
+    return { success: false, message: 'Missing reminder ID to complete.' };
+  }
+
+  const cleanId = reminderId.trim().toLowerCase();
+  const reminder = activeReminders.get(cleanId);
+  if (!reminder) {
+    return { success: false, message: `⚠️ *Reminder Not Found:* No active reminder with ID \`${cleanId}\`.` };
+  }
+
+  if (reminder.timerId) {
+    clearTimeout(reminder.timerId);
+  }
+  activeReminders.delete(cleanId);
+  savePersistedReminders();
+
+  privacyLog('info', 'REMINDER_COMPLETED', { reminderId: cleanId });
+
+  return {
+    success: true,
+    message: `✅ *Reminder Completed:* "${reminder.text}" marked as done! Great job.`,
+  };
+}
+
+/**
  * 30-Second sweeper for catching missed timers or clock jumps.
  */
 function runReminderSweeper() {
   const now = Date.now();
   for (const [id, r] of activeReminders.entries()) {
-    if (r.targetTimeMs <= now) {
-      fireReminder(id).catch(() => {});
+    if (!r.fired && r.targetTimeMs <= now) {
+      fireReminder(id).catch((err) => {
+        privacyLog('warn', 'REMINDER_SWEEP_FIRE_FAILED', { reminderId: id, error: err?.message });
+      });
+    } else if (r.fired && r.firedAt && now - r.firedAt > 2 * 60 * 60 * 1000) {
+      // Retain fired reminders for 2 hours so action buttons resolve, then prune
+      activeReminders.delete(id);
     }
   }
 }

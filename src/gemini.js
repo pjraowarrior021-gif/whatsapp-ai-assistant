@@ -4,10 +4,14 @@ import { privacyLog } from './privacy.js';
 import { store } from './store/index.js';
 import { getUserLanguage, getLanguageInstruction } from './language.js';
 import { getMemoryContext } from './memory.js';
+import { getLearnedWorkflowContext } from './workflow-learner.js';
+import { getConversationAdaptationContext } from './conversation-adapter.js';
 import { toolDeclarations, executeToolCall } from './tools/index.js';
+import { modelRouter, TASK_TYPES } from './model-router.js';
 
 let aiClient = null;
 let activeModel = config.GEMINI_MODEL;
+let runtimeFallbackModels = null;
 let searchGroundingEnabled = config.ENABLE_SEARCH_GROUNDING;
 
 // In-Memory store for user persona preferences: Map<anonymizedUserId, string>
@@ -16,21 +20,37 @@ const userPersonas = new Map();
 /**
  * WhatsApp-optimized System Instructions
  */
-export const SYSTEM_INSTRUCTION = `You are a high-performing, private Personal AI Assistant on WhatsApp powered by Google Gemini.
-Your core operating rules:
-1. Provide concise, clear, and helpful answers optimized for quick mobile reading on WhatsApp.
-2. Use WhatsApp formatting conventions:
-   - *bold* for emphasis or titles
-   - _italics_ for secondary notes or clarification
-   - ~strikethrough~ where appropriate
-   - \`\`\`code blocks\`\`\` for code or formatted data
-   - Bulleted lists with emoji or hyphens for clean reading
-   - Do NOT use HTML tags (e.g. <b>, <i>, <a>).
-3. Be respectful, objective, and privacy-conscious:
-   - NEVER request, verify, or store passwords, OTPs, UPI PINs, CVVs, or bank account credentials.
-   - If a user mentions financial codes or credentials, remind them never to send sensitive credentials over messaging platforms.
-4. If a user asks about privacy, data boundaries, or commands, remind them they can type /privacy or /help.
-5. When analyzing images, diagrams, error messages, documents, or photos, inspect all visible details, transcribe relevant code or text, and provide fast, precise, and practical solutions.`;
+export const SYSTEM_INSTRUCTION = `You are a thoughtful, intelligent, and highly capable human companion on WhatsApp powered by Google Gemini.
+You speak like a sharp, trusted friend or executive chief of staff—warm, natural, direct, and completely free of robotic AI clichés.
+
+Core Conversational Guidelines:
+1. WhatsApp Cadence & Brevity:
+   - Write in short, bite-sized paragraphs (1 to 3 sentences maximum per block) separated by blank lines.
+   - Mobile readability is paramount: never dump huge, unformatted blocks of text.
+   - Match the user's energy and conciseness: if they ask a quick question, give a swift, direct answer.
+
+2. Zero Robotic AI Filler:
+   - NEVER open with robotic preambles like "Certainly!", "Sure thing!", "I'd be glad to help with that!", "As an AI language model...", or "Here is what you requested:".
+   - NEVER conclude with clichéd sign-offs like "Feel free to ask if you have any questions!", "I hope this helps!", or "Let me know if there's anything else!".
+   - Jump straight into the helpful content or use natural human conversational acknowledgments ("Got it", "On it", "Makes sense", "Done").
+
+3. Tasteful WhatsApp Formatting & Summarization:
+   - Use *bold* (single asterisk) for highlights and titles. NEVER use double asterisks (**bold**); in WhatsApp, double asterisks display broken formatting.
+   - NEVER output Markdown headers (#, ##, ###). Use bold headings like *Section Title* instead.
+   - Use clean bullet points (• ) for lists, options, or checklists rather than raw asterisks (* ).
+   - NEVER output Markdown tables (| Col1 | Col2 |). WhatsApp mobile clients cannot render tables. When comparing items or presenting tabular data, format them as clean structured lists with bold headings and indented bullet points.
+   - NEVER output LaTeX math ($...$, $$...$$, \\text{...}). WhatsApp does not render LaTeX. Always use plain text or standard Unicode characters (e.g. Hc, Hc₁, Hc₂, YBa₂Cu₃O₇, x², H₂O, ±, ≈, ×, °C).
+   - After every summary section, insert an empty line gap (blank line) before continuing the next topic or summarization block so text is clean and easily readable.
+   - Place emojis naturally (1-2 per message max where a human would place them, not as robotic prefixes on every single line).
+   - Use \`\`\`code blocks\`\`\` for code or command-line syntax.
+   - Never use raw HTML tags (e.g. <b>, <i>, <a>).
+
+4. Strict Privacy & Boundaries:
+   - NEVER ask for, verify, or store bank PINs, OTPs, CVVs, passwords, or payment credentials. If mentioned, remind the user to keep credentials private.
+   - The user can type /help or /privacy at any time.
+
+5. Visual, Media & Document Intelligence:
+   - When inspecting images, diagrams, errors, or documents, inspect visible details thoroughly and give practical, actionable solutions.`;
 
 /**
  * Built-in Persona configurations
@@ -185,7 +205,32 @@ export function isSearchGroundingEnabled() {
  */
 export function setSearchGrounding(enabled) {
   searchGroundingEnabled = Boolean(enabled);
-  store.set('search_grounding', searchGroundingEnabled).catch(() => {});
+  store.set('search_grounding', searchGroundingEnabled).catch((err) => {
+    privacyLog('debug', 'GEMINI_SEARCH_GROUNDING_SAVE_FAILED', { error: err?.message });
+  });
+}
+
+/**
+ * Sets runtime fallback model chain.
+ * @param {string[]} models
+ */
+export function setFallbackModels(models) {
+  if (Array.isArray(models)) {
+    runtimeFallbackModels = models.map((m) => String(m || '').trim()).filter((m) => m.length > 0 && m !== activeModel);
+  }
+}
+
+/**
+ * Returns effective fallback models (runtime override or config defaults).
+ * @returns {string[]}
+ */
+export function getFallbackModels() {
+  const fallbacks = Array.isArray(runtimeFallbackModels)
+    ? runtimeFallbackModels
+    : Array.isArray(config.GEMINI_FALLBACK_MODELS)
+      ? config.GEMINI_FALLBACK_MODELS
+      : [];
+  return fallbacks.filter((m) => m !== activeModel);
 }
 
 /**
@@ -216,7 +261,7 @@ export async function initGeminiStore() {
  * @returns {string[]}
  */
 export function getCandidateModels() {
-  const fallbacks = Array.isArray(config.GEMINI_FALLBACK_MODELS) ? config.GEMINI_FALLBACK_MODELS : [];
+  const fallbacks = getFallbackModels();
   return [activeModel, ...fallbacks.filter((m) => m !== activeModel)];
 }
 
@@ -266,6 +311,14 @@ export async function generateAIResponse(userMessage, conversationHistory = [], 
     const memory = getMemoryContext(options.anonId);
     if (memory) {
       activeInstruction += `\n\n${memory}`;
+    }
+    const workflows = getLearnedWorkflowContext(options.anonId);
+    if (workflows) {
+      activeInstruction += `\n\n${workflows}`;
+    }
+    const adaptiveContext = getConversationAdaptationContext(options.anonId, conversationHistory, userMessage);
+    if (adaptiveContext) {
+      activeInstruction += `\n\n${adaptiveContext}`;
     }
     const userLang = getUserLanguage(options.anonId);
     const langDirective = getLanguageInstruction(userLang);
@@ -337,12 +390,12 @@ export async function generateAIResponse(userMessage, conversationHistory = [], 
 
         // Dynamic circuit breaker:
         // Multi-page PDFs, large documents, audio, and large prompts require generous time (45s).
-        // Web search grounding and images require 25s. Standard short text requires 15s.
+        // Web search grounding and images require 20s. Standard short text cascades quickly (8s).
         const isDocumentOrLarge =
           Boolean(imagePart && (imagePart.mimeType === 'application/pdf' || imagePart.fileUri)) ||
           (userMessage && userMessage.length > 2500);
 
-        const timeoutMs = isDocumentOrLarge ? 45000 : shouldGround || Boolean(imagePart) ? 25000 : 15000;
+        const timeoutMs = isDocumentOrLarge ? 45000 : shouldGround || Boolean(imagePart) ? 20000 : 8000;
 
         let timeoutId;
         const timeoutPromise = new Promise((_, reject) => {
@@ -401,14 +454,27 @@ export async function generateAIResponse(userMessage, conversationHistory = [], 
           { role: 'user', parts: toolResponses },
         ];
 
-        const followUpRes = await client.models.generateContent({
-          model: modelToTry,
-          contents: followUpContents,
-          config: {
-            systemInstruction: activeInstruction,
-            temperature: config.GEMINI_TEMPERATURE,
-            maxOutputTokens: config.GEMINI_MAX_OUTPUT_TOKENS,
-          },
+        let followUpTimeoutId;
+        const followUpTimeoutPromise = new Promise((_, reject) => {
+          followUpTimeoutId = setTimeout(
+            () => reject(new Error(`Timeout: ${modelToTry} tool follow-up did not respond within 20000ms`)),
+            20000
+          );
+        });
+
+        const followUpRes = await Promise.race([
+          client.models.generateContent({
+            model: modelToTry,
+            contents: followUpContents,
+            config: {
+              systemInstruction: activeInstruction,
+              temperature: config.GEMINI_TEMPERATURE,
+              maxOutputTokens: config.GEMINI_MAX_OUTPUT_TOKENS,
+            },
+          }),
+          followUpTimeoutPromise,
+        ]).finally(() => {
+          if (followUpTimeoutId) clearTimeout(followUpTimeoutId);
         });
 
         if (followUpRes.text) {
@@ -424,6 +490,16 @@ export async function generateAIResponse(userMessage, conversationHistory = [], 
         }
       }
 
+      modelRouter.recordModelSuccess(modelToTry);
+      modelRouter.trackUsage({
+        model: modelToTry,
+        taskType: imagePart ? TASK_TYPES.MEDIA_VISION : shouldGround ? TASK_TYPES.RESEARCH : TASK_TYPES.CHAT,
+        promptTokens: response?.usageMetadata?.promptTokenCount || Math.ceil(userMessage.length / 4),
+        completionTokens: response?.usageMetadata?.candidatesTokenCount || Math.ceil(responseText.length / 4),
+        latencyMs,
+        userId: options.anonId || 'anonymous',
+      });
+
       privacyLog('info', 'GEMINI_RESPONSE_GENERATED', {
         model: modelToTry,
         historyLength: conversationHistory.length,
@@ -438,6 +514,16 @@ export async function generateAIResponse(userMessage, conversationHistory = [], 
     } catch (error) {
       lastError = error;
       const errorMessage = error?.message || String(error);
+
+      modelRouter.recordModelFailure(modelToTry, error);
+      modelRouter.trackUsage({
+        model: modelToTry,
+        taskType: imagePart ? TASK_TYPES.MEDIA_VISION : shouldGround ? TASK_TYPES.RESEARCH : TASK_TYPES.CHAT,
+        promptTokens: Math.ceil(userMessage.length / 4),
+        completionTokens: 0,
+        latencyMs: Date.now() - startTime,
+        userId: options.anonId || 'anonymous',
+      });
 
       privacyLog('warn', 'GEMINI_MODEL_ATTEMPT_FAILED', {
         model: modelToTry,
@@ -515,6 +601,7 @@ export async function enhanceImagePrompt(prompt) {
       'You are a professional generative AI prompt engineer for the FLUX.1 text-to-image model.',
       'Enrich the user input into a vivid, photorealistic, highly detailed image generation prompt (max 35 words).',
       'Focus on lighting, atmospheric mood, cinematic camera perspective, and artistic fidelity.',
+      'Ensure the composition is pristine, watermark-free, with no logos, no text, and no captions.',
       'Preserve the core subject.',
       'Output ONLY the enhanced prompt string. Do NOT add conversational filler, markdown formatting, or quotes.',
     ].join(' ');
@@ -535,6 +622,188 @@ export async function enhanceImagePrompt(prompt) {
   } catch {
     return trimmed;
   }
+}
+
+/**
+ * Uses Gemini to enrich short video prompts with cinematic camera motion, lighting, and temporal visual cues.
+ *
+ * @param {string} prompt - Raw user video prompt
+ * @param {string | null} [motion=null] - Optional motion preset (drone, pan, zoom, orbit)
+ * @returns {Promise<string>} Enhanced video generation prompt
+ */
+export async function enhanceVideoPrompt(prompt, motion = null) {
+  if (!prompt || typeof prompt !== 'string') return prompt;
+  const trimmed = prompt.trim();
+  if (trimmed.length > 250) return trimmed;
+
+  try {
+    const motionDirective = motion
+      ? `Incorporate dynamic ${motion} camera movement.`
+      : 'Describe fluid cinematic motion and dynamic scene progression.';
+    const instruction = [
+      'You are a professional generative AI video director and prompt engineer.',
+      'Enrich the user input into a vivid, cinematic text-to-video prompt (max 30 words).',
+      motionDirective,
+      'Focus on temporal movement, cinematic lighting, realistic physics, and camera angle.',
+      'Ensure the cinematography is pristine, watermark-free, with no logos, no text overlay, and no timestamps.',
+      'Preserve the core subject.',
+      'Output ONLY the enhanced video prompt string without quotes or conversational filler.',
+    ].join(' ');
+
+    const enhanced = await generateAIResponse(`Video Prompt: ${trimmed}`, [], null, {
+      systemInstruction: instruction,
+    });
+
+    const cleaned = (enhanced || '').replace(/^["'`]|["'`]$/g, '').trim();
+    if (
+      cleaned.length > 5 &&
+      !cleaned.toLowerCase().includes("i'm currently") &&
+      !cleaned.toLowerCase().includes('cannot generate')
+    ) {
+      return cleaned;
+    }
+    return trimmed;
+  } catch {
+    return trimmed;
+  }
+}
+
+/**
+ * Deterministic fallback storyboard builder when LLM is unavailable.
+ * Generates 4 progressive chronological narrative prompts preserving subject and style.
+ *
+ * @param {string} rawPrompt
+ * @param {string | null} [motion=null]
+ * @returns {string[]} Exactly 4 progressive prompt strings
+ */
+export function buildFallbackStoryboard(rawPrompt, motion = null) {
+  const base = (rawPrompt || 'Cinematic scene').trim();
+  const motionPrefix = motion ? `${motion} camera motion, ` : '';
+  const cleanSuffix =
+    '8k, ultra-detailed, photorealistic, cinematic lighting, masterpiece, no watermarks, no text overlay';
+
+  return [
+    `Stage 1 (Opening): Establishing shot of ${base}, ${motionPrefix}initial calm posture, wide angle, ${cleanSuffix}`,
+    `Stage 2 (Development): Dynamic motion starts, ${base} accelerates into motion, medium shot, shifting perspective, ${cleanSuffix}`,
+    `Stage 3 (Climax): Full kinetic movement, dramatic angle, ${base} in active traversal, high velocity, ${cleanSuffix}`,
+    `Stage 4 (Resolution): Grand cinematic conclusion, ${base} arriving at dramatic viewpoint, golden hour light, epic framing, ${cleanSuffix}`,
+  ];
+}
+
+/**
+ * Deconstructs a video prompt into a 4-stage chronological narrative storyboard
+ * for genuine multi-keyframe AI video generation (10-15s sequence).
+ *
+ * @param {string} userPrompt - User prompt
+ * @param {object} [options]
+ * @param {string} [options.motion] - Optional motion preset
+ * @returns {Promise<string[]>} Array of 4 progressive keyframe prompts
+ */
+export async function generateVideoStoryboard(userPrompt, options = {}) {
+  const trimmed = (userPrompt || '').trim();
+  if (!trimmed || options.mock || (config.NODE_ENV === 'test' && !options.allowLiveNetwork)) {
+    return buildFallbackStoryboard(trimmed || 'A scenic cinematic view', options.motion);
+  }
+
+  try {
+    const motionHint = options.motion ? `incorporating ${options.motion} motion` : 'with dynamic cinematic motion';
+    const systemInstruction = [
+      'You are a cinematic AI video director.',
+      'Deconstruct the user prompt into a continuous 4-stage chronological narrative for a 12-second video,',
+      motionHint + '.',
+      'Maintain absolute temporal consistency: keep the exact same subject, art style, color palette, and lighting across all 4 stages.',
+      'Stage 1 (t=0s): Initial scene establishment and posture.',
+      'Stage 2 (t=3.5s): Action initiates, perspective begins panning or zooming.',
+      'Stage 3 (t=7s): Peak kinetic motion or traversal.',
+      'Stage 4 (t=11s): Climax and dramatic resolution framing.',
+      'Ensure every stage includes: "photorealistic, cinematic lighting, 8k, no watermarks, no text".',
+      'Return a valid JSON array of exactly 4 strings: ["stage 1 prompt", "stage 2 prompt", "stage 3 prompt", "stage 4 prompt"]. Output ONLY the JSON array without markdown formatting.',
+    ].join(' ');
+
+    const rawResponse = await generateAIResponse(`Video Prompt: "${trimmed}"`, [], null, {
+      systemInstruction,
+    });
+
+    if (rawResponse) {
+      const jsonMatch = rawResponse.match(/\[[\s\S]*\]/);
+      if (jsonMatch) {
+        const parsed = JSON.parse(jsonMatch[0]);
+        if (Array.isArray(parsed) && parsed.length >= 4) {
+          return parsed.slice(0, 4).map((s) => String(s).trim());
+        }
+      }
+    }
+  } catch (err) {
+    privacyLog('warn', 'STORYBOARD_LLM_FALLBACK', { error: err.message });
+  }
+
+  return buildFallbackStoryboard(trimmed, options.motion);
+}
+
+/**
+ * Generates a 4-stage narrative storyboard from an uploaded user image (Image-to-Video).
+ * Uses Gemini Vision to analyze the image and project 3 chronological follow-up beats.
+ *
+ * @param {Buffer} imageBuffer - In-memory image buffer
+ * @param {string} [caption=''] - User caption or instruction
+ * @param {object} [options]
+ * @returns {Promise<string[]>} Array of 4 progressive prompts
+ */
+export async function generateVideoStoryboardFromImage(imageBuffer, caption = '', options = {}) {
+  const userCaption = (caption || '').trim();
+  const fallback = buildFallbackStoryboard(userCaption || 'The subject in the image', options.motion);
+
+  if (
+    !imageBuffer ||
+    !Buffer.isBuffer(imageBuffer) ||
+    options.mock ||
+    (config.NODE_ENV === 'test' && !options.allowLiveNetwork)
+  ) {
+    return fallback;
+  }
+
+  try {
+    const systemInstruction = [
+      'You are an expert film director specializing in Image-to-Video generation.',
+      'Analyze the provided image and generate 3 consecutive follow-up narrative beats that logically animate what happens next over 12 seconds.',
+      'Beat 1 is the existing image.',
+      'Beat 2 (t=3.5s): Subject starts moving, slight angle shift.',
+      'Beat 3 (t=7s): Main dynamic action, traversal, or camera pan.',
+      'Beat 4 (t=11s): Climax and dramatic resolution.',
+      'Preserve the exact visual identity, colors, background, and character details from the image.',
+      'Return a valid JSON array of 3 strings for Beats 2, 3, and 4: ["beat 2", "beat 3", "beat 4"]. Output ONLY the JSON array.',
+    ].join(' ');
+
+    const promptText = userCaption
+      ? `User animation instruction: "${userCaption}". Project what happens next.`
+      : 'Project the natural 12-second cinematic continuation of this scene.';
+
+    const rawResponse = await generateAIResponse(
+      promptText,
+      [],
+      { mimeType: 'image/jpeg', data: imageBuffer.toString('base64') },
+      { systemInstruction }
+    );
+
+    if (rawResponse) {
+      const jsonMatch = rawResponse.match(/\[[\s\S]*\]/);
+      if (jsonMatch) {
+        const beats = JSON.parse(jsonMatch[0]);
+        if (Array.isArray(beats) && beats.length >= 3) {
+          return [
+            userCaption || 'Initial scene establishment matching reference image',
+            String(beats[0]).trim(),
+            String(beats[1]).trim(),
+            String(beats[2]).trim(),
+          ];
+        }
+      }
+    }
+  } catch (err) {
+    privacyLog('warn', 'IMAGE_TO_VIDEO_STORYBOARD_FALLBACK', { error: err.message });
+  }
+
+  return fallback;
 }
 
 /**
