@@ -37,3 +37,6 @@ tmp/
 temp/
 scratch/
 .data/
+reports/
+*.pdf
+*.zip

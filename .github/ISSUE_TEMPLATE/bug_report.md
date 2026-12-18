@@ -1,30 +1,34 @@
 ---
-name: Bug Report
-about: Create a report to help us improve
-title: '[BUG] '
+name: Bug report
+about: Report a reproducible problem (do not include private data or secrets)
+title: 'bug: '
 labels: bug
 assignees: ''
 ---
 
-**Describe the Bug**
-A clear and concise description of what the bug is.
+## Summary
 
-**To Reproduce**
-Steps to reproduce the behavior:
+Describe the problem and its impact.
 
-1. Configure `.env` with `...`
-2. Send WhatsApp message `...`
-3. Check server logs / response
+## Steps to reproduce
 
-**Expected Behavior**
-A clear and concise description of what you expected to happen.
+Use synthetic/test data only. Do not include real phone numbers, message contents, API keys, access tokens, or unredacted logs.
 
-**Environment Information:**
+1.
+2.
+3.
 
-- OS: [e.g. Ubuntu 24.04, Windows 11, macOS]
-- Node.js Version: [e.g. 20.12.0, 22.0.0]
-- State Backend: [e.g. memory, redis]
-- Active Gemini Model: [e.g. gemini-3.5-flash-lite]
+## Expected and actual behavior
 
-**Screenshots / Redacted Logs**
-If applicable, paste sanitized logs here (ensure all phone numbers, tokens, and keys are redacted).
+- Expected:
+- Actual:
+
+## Environment
+
+- OS:
+- Node.js version (`node --version`):
+- Install/configuration details (omit secret values):
+
+## Logs or screenshots
+
+Share only sanitized output. Remove phone numbers, names, message content, tokens, and other personal or confidential data before posting.

@@ -1,0 +1,8 @@
+name = "whatsapp-failover"
+main = "worker.js"
+compatibility_date = "2024-11-01"
+
+[vars]
+PRIMARY_URL = "https://whatsapp-ai-assistant-ci54.onrender.com"
+BACKUP_URL = "https://whatsapp-ai-assistant-production-ab34.up.railway.app"
+TIMEOUT_MS = "18000"

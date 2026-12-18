@@ -1,5 +1,6 @@
 import { config, normalizePhoneNumber } from './config.js';
 import { privacyLog } from './privacy.js';
+import { formatForWhatsApp } from './formatter.js';
 
 const WHATSAPP_API_BASE = 'https://graph.facebook.com';
 const MAX_WHATSAPP_MESSAGE_LENGTH = 4000; // WhatsApp hard limit is 4096; safe margin at 4000
@@ -80,7 +81,8 @@ const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
  */
 export async function sendWhatsAppMessage(to, messageText) {
   const normalizedTo = normalizePhoneNumber(to);
-  const chunks = splitMessageIntoChunks(messageText);
+  const formattedText = formatForWhatsApp(messageText);
+  const chunks = splitMessageIntoChunks(formattedText);
   const messageIds = [];
 
   if (!config.WHATSAPP_TOKEN || !config.WHATSAPP_PHONE_NUMBER_ID) {
@@ -167,16 +169,109 @@ export async function sendWhatsAppMessage(to, messageText) {
 }
 
 /**
- * Marks an incoming WhatsApp message as read (displays the blue ticks).
- * @param {string} messageId
+ * Marks an incoming WhatsApp message as read (displays the blue ticks)
+ * and displays the native animated typing indicator in WhatsApp.
+ *
+ * @param {string} messageId - Incoming message WAMID
+ * @param {{ typing?: boolean }} [options] - Whether to show the typing indicator (defaults to true)
  * @returns {Promise<boolean>}
  */
-export async function markMessageAsRead(messageId) {
+export async function markMessageAsRead(messageId, options = {}) {
   if (!config.WHATSAPP_TOKEN || !config.WHATSAPP_PHONE_NUMBER_ID || !messageId) {
     return false;
   }
 
   const endpoint = `${WHATSAPP_API_BASE}/${config.WHATSAPP_API_VERSION}/${config.WHATSAPP_PHONE_NUMBER_ID}/messages`;
+
+  const payload = {
+    messaging_product: 'whatsapp',
+    status: 'read',
+    message_id: messageId,
+  };
+
+  if (options.typing !== false) {
+    payload.typing_indicator = { type: 'text' };
+  }
+
+  try {
+    let response = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${config.WHATSAPP_TOKEN}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+    });
+
+    // Fallback without typing_indicator if Meta API version rejects the typing indicator field
+    if (!response.ok && payload.typing_indicator) {
+      delete payload.typing_indicator;
+      response = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${config.WHATSAPP_TOKEN}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(payload),
+      });
+    }
+
+    return response.ok;
+  } catch {
+    // Non-critical, ignore read receipt errors
+    return false;
+  }
+}
+
+/**
+ * Sends or refreshes the native WhatsApp animated typing indicator for an incoming message.
+ *
+ * @param {string} messageId - Incoming message WAMID
+ * @returns {Promise<boolean>}
+ */
+export async function sendWhatsAppTypingIndicator(messageId) {
+  return markMessageAsRead(messageId, { typing: true });
+}
+
+/**
+ * Sends a native emoji reaction to a specific WhatsApp message.
+ *
+ * @param {string} to - Recipient phone number
+ * @param {string} messageId - Incoming message WAMID
+ * @param {string} [emoji=''] - Single emoji character (e.g. '⏳', '✅', '❤️', or '' to remove)
+ * @returns {Promise<{ success: boolean, messageId?: string, error?: string }>}
+ */
+export async function sendWhatsAppReaction(to, messageId, emoji = '') {
+  const normalizedTo = normalizePhoneNumber(to);
+  if (!messageId) {
+    return { success: false, error: 'Missing message ID' };
+  }
+
+  // Bypass outbound network calls in test mode or with mock numbers
+  if (
+    config.NODE_ENV === 'test' ||
+    normalizedTo === '910000000000' ||
+    normalizedTo.startsWith('0000') ||
+    normalizedTo.startsWith('9999')
+  ) {
+    return { success: true, messageId: `sim_react_${Date.now()}` };
+  }
+
+  if (!config.WHATSAPP_TOKEN || !config.WHATSAPP_PHONE_NUMBER_ID) {
+    return { success: false, error: 'Missing WHATSAPP_TOKEN or WHATSAPP_PHONE_NUMBER_ID' };
+  }
+
+  const endpoint = `${WHATSAPP_API_BASE}/${config.WHATSAPP_API_VERSION}/${config.WHATSAPP_PHONE_NUMBER_ID}/messages`;
+  const payload = {
+    messaging_product: 'whatsapp',
+    recipient_type: 'individual',
+    to: normalizedTo,
+    type: 'reaction',
+    reaction: {
+      message_id: messageId,
+      emoji: emoji || '',
+    },
+  };
 
   try {
     const response = await fetch(endpoint, {
@@ -185,17 +280,17 @@ export async function markMessageAsRead(messageId) {
         Authorization: `Bearer ${config.WHATSAPP_TOKEN}`,
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({
-        messaging_product: 'whatsapp',
-        status: 'read',
-        message_id: messageId,
-      }),
+      body: JSON.stringify(payload),
     });
 
-    return response.ok;
-  } catch {
-    // Non-critical, ignore read receipt errors
-    return false;
+    const data = await response.json();
+    if (!response.ok) {
+      return { success: false, error: data?.error?.message || `HTTP ${response.status}` };
+    }
+
+    return { success: true, messageId: data.messages?.[0]?.id };
+  } catch (err) {
+    return { success: false, error: err.message };
   }
 }
 
@@ -209,7 +304,8 @@ export async function markMessageAsRead(messageId) {
  */
 export async function sendWhatsAppButtons(to, bodyText, buttons = []) {
   const normalizedTo = normalizePhoneNumber(to);
-  if (!config.WHATSAPP_TOKEN || !config.WHATSAPP_PHONE_NUMBER_ID || !bodyText) {
+  const formattedBody = formatForWhatsApp(bodyText);
+  if (!config.WHATSAPP_TOKEN || !config.WHATSAPP_PHONE_NUMBER_ID || !formattedBody) {
     return { success: false, error: 'Missing configuration or body text' };
   }
 
@@ -234,8 +330,8 @@ export async function sendWhatsAppButtons(to, bodyText, buttons = []) {
   // Meta Cloud API interactive buttons enforce a strict 1024-character cap on body text.
   // If the message exceeds 1024 characters, send the full text via standard message chunks first,
   // then dispatch the interactive buttons with a concise action prompt.
-  if (bodyText.length > 1024) {
-    await sendWhatsAppMessage(normalizedTo, bodyText);
+  if (formattedBody.length > 1024) {
+    await sendWhatsAppMessage(normalizedTo, formattedBody);
     if (cleanButtons.length === 0) {
       return { success: true };
     }
@@ -249,7 +345,7 @@ export async function sendWhatsAppButtons(to, bodyText, buttons = []) {
     type: 'interactive',
     interactive: {
       type: 'button',
-      body: { text: bodyText },
+      body: { text: formattedBody },
       action: {
         buttons: cleanButtons,
       },
@@ -292,7 +388,8 @@ export async function sendWhatsAppButtons(to, bodyText, buttons = []) {
  */
 export async function sendWhatsAppList(to, bodyText, rows = [], buttonText = 'Options') {
   const normalizedTo = normalizePhoneNumber(to);
-  if (!config.WHATSAPP_TOKEN || !config.WHATSAPP_PHONE_NUMBER_ID || !bodyText) {
+  const formattedBody = formatForWhatsApp(bodyText);
+  if (!config.WHATSAPP_TOKEN || !config.WHATSAPP_PHONE_NUMBER_ID || !formattedBody) {
     return { success: false, error: 'Missing configuration or body text' };
   }
 
@@ -319,7 +416,7 @@ export async function sendWhatsAppList(to, bodyText, rows = [], buttonText = 'Op
     type: 'interactive',
     interactive: {
       type: 'list',
-      body: { text: bodyText },
+      body: { text: formattedBody },
       action: {
         button: String(buttonText).substring(0, 20),
         sections: [
@@ -518,7 +615,8 @@ export async function uploadWhatsAppMedia(buffer, mimeType = 'image/jpeg') {
   const endpoint = `${WHATSAPP_API_BASE}/${config.WHATSAPP_API_VERSION}/${config.WHATSAPP_PHONE_NUMBER_ID}/media`;
 
   const isAudio = mimeType.includes('audio') || mimeType.includes('mpeg') || mimeType.includes('ogg');
-  const filename = isAudio ? 'audio.mp3' : 'image.jpg';
+  const isVideo = mimeType.includes('video') || mimeType.includes('mp4');
+  const filename = isAudio ? 'audio.mp3' : isVideo ? 'video.mp4' : 'image.jpg';
   const formData = new FormData();
   formData.append('messaging_product', 'whatsapp');
   formData.append('type', mimeType);
@@ -535,14 +633,26 @@ export async function uploadWhatsAppMedia(buffer, mimeType = 'image/jpeg') {
 
     const data = await res.json();
     if (!res.ok || !data?.id) {
+      privacyLog('warn', 'WHATSAPP_MEDIA_UPLOAD_FAILED', {
+        status: res.status,
+        error: data?.error?.message,
+      });
       return { success: false, error: data?.error?.message || 'Media upload failed' };
     }
 
+    privacyLog('info', 'WHATSAPP_MEDIA_UPLOAD_SUCCESS', { mediaId: data.id });
     return { success: true, mediaId: data.id };
   } catch (err) {
+    privacyLog('error', 'WHATSAPP_MEDIA_UPLOAD_ERROR', { error: err.message });
     return { success: false, error: err.message };
   }
 }
+
+/**
+ * Sends a read receipt status update to WhatsApp Cloud API.
+ * Turns user's message ticks blue immediately for instant visual confirmation.
+ */
+export const sendWhatsAppReadReceipt = markMessageAsRead;
 
 /**
  * Sends an image message to a WhatsApp user via the WhatsApp Cloud API.
@@ -573,7 +683,11 @@ export async function sendWhatsAppImage(to, imageSource, caption = '') {
   }
 
   let imagePayload;
-  if (Buffer.isBuffer(imageSource) || (imageSource && imageSource.buffer)) {
+  let uploadedMediaId = null;
+  if (imageSource && imageSource.mediaId) {
+    imagePayload = { id: imageSource.mediaId, caption: caption || undefined };
+    uploadedMediaId = imageSource.mediaId;
+  } else if (Buffer.isBuffer(imageSource) || (imageSource && imageSource.buffer)) {
     const buf = Buffer.isBuffer(imageSource) ? imageSource : imageSource.buffer;
     const mime = imageSource.mimeType || 'image/jpeg';
     const uploadRes = await uploadWhatsAppMedia(buf, mime);
@@ -585,6 +699,7 @@ export async function sendWhatsAppImage(to, imageSource, caption = '') {
       }
     } else {
       imagePayload = { id: uploadRes.mediaId, caption: caption || undefined };
+      uploadedMediaId = uploadRes.mediaId;
     }
   } else if (typeof imageSource === 'string') {
     imagePayload = { link: imageSource, caption: caption || undefined };
@@ -627,11 +742,109 @@ export async function sendWhatsAppImage(to, imageSource, caption = '') {
       messageId,
     });
 
-    return { success: true, messageId };
+    return { success: true, messageId, mediaId: uploadedMediaId };
   } catch (err) {
     privacyLog('error', 'WHATSAPP_IMAGE_SEND_NETWORK_ERROR', {
       message: err.message,
     });
+    return { success: false, error: err.message };
+  }
+}
+
+/**
+ * Sends a video message to a WhatsApp user via the WhatsApp Cloud API.
+ * Supports clean in-memory Buffers (uploaded directly to Meta) or public HTTPS URLs.
+ * Strictly checks the 16MB file size cap for WhatsApp video messages prior to upload.
+ *
+ * @param {string} to - Recipient phone number (E.164 digits)
+ * @param {string | Buffer | { buffer: Buffer, mimeType?: string, fallbackUrl?: string }} videoSource
+ * @param {string} [caption=''] - Optional caption text
+ * @returns {Promise<{ success: boolean, messageId?: string, error?: string }>}
+ */
+export async function sendWhatsAppVideo(to, videoSource, caption = '') {
+  const normalizedTo = normalizePhoneNumber(to);
+  if (!config.WHATSAPP_TOKEN || !config.WHATSAPP_PHONE_NUMBER_ID || !videoSource) {
+    privacyLog('warn', 'WHATSAPP_VIDEO_SEND_SKIPPED', {
+      note: 'Missing token, phone ID, or video source',
+    });
+    return { success: false, error: 'Missing configuration or video source' };
+  }
+
+  // Meta WhatsApp Cloud API limits video payloads to 16MB
+  if (Buffer.isBuffer(videoSource) || (videoSource && videoSource.buffer)) {
+    const buf = Buffer.isBuffer(videoSource) ? videoSource : videoSource.buffer;
+    if (buf.length > 16 * 1024 * 1024) {
+      return { success: false, error: 'Video exceeds WhatsApp 16MB limit' };
+    }
+  }
+
+  // Bypass outbound network calls in test scenarios with dummy phone numbers or during test runs
+  if (
+    config.NODE_ENV === 'test' ||
+    normalizedTo === '910000000000' ||
+    normalizedTo.startsWith('0000') ||
+    normalizedTo.startsWith('9999')
+  ) {
+    return { success: true, messageId: `sim_test_vid_${Date.now()}` };
+  }
+
+  let videoPayload;
+  if (Buffer.isBuffer(videoSource) || (videoSource && videoSource.buffer)) {
+    const buf = Buffer.isBuffer(videoSource) ? videoSource : videoSource.buffer;
+    const mime = videoSource.mimeType || 'video/mp4';
+    const uploadRes = await uploadWhatsAppMedia(buf, mime);
+    if (!uploadRes.success) {
+      if (videoSource.fallbackUrl) {
+        videoPayload = { link: videoSource.fallbackUrl, caption: caption || undefined };
+      } else {
+        return { success: false, error: uploadRes.error };
+      }
+    } else {
+      videoPayload = { id: uploadRes.mediaId, caption: caption || undefined };
+    }
+  } else if (typeof videoSource === 'string') {
+    videoPayload = { link: videoSource, caption: caption || undefined };
+  } else {
+    return { success: false, error: 'Invalid video source' };
+  }
+
+  const endpoint = `${WHATSAPP_API_BASE}/${config.WHATSAPP_API_VERSION}/${config.WHATSAPP_PHONE_NUMBER_ID}/messages`;
+
+  const payload = {
+    messaging_product: 'whatsapp',
+    recipient_type: 'individual',
+    to: normalizedTo,
+    type: 'video',
+    video: videoPayload,
+  };
+
+  try {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${config.WHATSAPP_TOKEN}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+    });
+
+    const data = await res.json();
+    if (!res.ok) {
+      privacyLog('error', 'WHATSAPP_VIDEO_SEND_FAILED', {
+        status: res.status,
+        error: data?.error?.message,
+      });
+      return { success: false, error: data?.error?.message || 'Failed to send WhatsApp video' };
+    }
+
+    const messageId = data?.messages?.[0]?.id || `vid_${Date.now()}`;
+    privacyLog('info', 'WHATSAPP_VIDEO_SENT', {
+      toEnding: normalizedTo.slice(-4),
+      messageId,
+    });
+    return { success: true, messageId };
+  } catch (err) {
+    privacyLog('error', 'WHATSAPP_VIDEO_NETWORK_ERROR', { error: err.message });
     return { success: false, error: err.message };
   }
 }
@@ -736,7 +949,13 @@ export async function sendWhatsAppAudio(to, audioSource) {
  * @param {string} [caption='']
  * @returns {Promise<{ success: boolean, messageId?: string, error?: string }>}
  */
-export async function sendWhatsAppDocument(to, documentSource, filename = 'document.json', caption = '') {
+export async function sendWhatsAppDocument(
+  to,
+  documentSource,
+  filename = 'document.json',
+  caption = '',
+  mimeType = null
+) {
   const normalizedTo = normalizePhoneNumber(to);
 
   if (!config.WHATSAPP_TOKEN || !config.WHATSAPP_PHONE_NUMBER_ID) {
@@ -755,13 +974,28 @@ export async function sendWhatsAppDocument(to, documentSource, filename = 'docum
     return { success: true, messageId: `sim_test_doc_${Date.now()}` };
   }
 
+  let effectiveMime = mimeType;
+  if (!effectiveMime) {
+    if (filename.endsWith('.png')) effectiveMime = 'image/png';
+    else if (filename.endsWith('.jpg') || filename.endsWith('.jpeg')) effectiveMime = 'image/jpeg';
+    else if (filename.endsWith('.pdf')) effectiveMime = 'application/pdf';
+    else if (filename.endsWith('.json')) effectiveMime = 'application/json';
+    else effectiveMime = 'application/octet-stream';
+  }
+
   let docPayload;
-  if (Buffer.isBuffer(documentSource)) {
-    const uploadRes = await uploadWhatsAppMedia(documentSource, 'application/json');
+  let uploadedMediaId = null;
+  if (documentSource && documentSource.mediaId) {
+    docPayload = { id: documentSource.mediaId, filename, caption };
+    uploadedMediaId = documentSource.mediaId;
+  } else if (Buffer.isBuffer(documentSource) || (documentSource && documentSource.buffer)) {
+    const buf = Buffer.isBuffer(documentSource) ? documentSource : documentSource.buffer;
+    const uploadRes = await uploadWhatsAppMedia(buf, effectiveMime);
     if (!uploadRes.success) {
       return { success: false, error: uploadRes.error };
     }
     docPayload = { id: uploadRes.mediaId, filename, caption };
+    uploadedMediaId = uploadRes.mediaId;
   } else if (typeof documentSource === 'string') {
     docPayload = { link: documentSource, filename, caption };
   } else {
@@ -797,7 +1031,7 @@ export async function sendWhatsAppDocument(to, documentSource, filename = 'docum
     }
 
     const messageId = data?.messages?.[0]?.id;
-    return { success: true, messageId };
+    return { success: true, messageId, mediaId: uploadedMediaId };
   } catch (err) {
     privacyLog('error', 'WHATSAPP_DOCUMENT_SEND_NETWORK_ERROR', { error: err.message });
     return { success: false, error: err.message };
@@ -867,3 +1101,6 @@ export async function sendWhatsAppTemplate(to, templateName, languageCode = 'en'
     return { success: false, error: err.message };
   }
 }
+
+export { sendWhatsAppInteractive, buildQuickReplyButtons, buildListMenu, buildFlowMessage } from './interactive.js';
+export { formatForWhatsApp } from './formatter.js';

@@ -1,6 +1,9 @@
 import crypto from 'crypto';
+import { URL } from 'node:url';
 import { config, normalizePhoneNumber } from './config.js';
 import { store } from './store/index.js';
+import { clearUserProfile } from './conversation-adapter.js';
+import { isKnownContact } from './contacts.js';
 
 // Internal session store: In-Memory ONLY (zero disk writes)
 // Map<anonymizedUserId, { messages: Array<{role: string, parts: Array<{text: string}>}>, lastActivity: number }>
@@ -21,8 +24,41 @@ const userVoicePreferences = new Map();
 const recentLogsRing = [];
 const MAX_RECENT_LOGS = 50;
 
-// Salt generated at runtime; resets on every process restart to ensure non-linkability across restarts
+// Live PII Redaction Counters
+const redactionCounters = {
+  'Payment Card': 0,
+  'Card Security Code': 0,
+  PIN: 0,
+  Password: 0,
+  'National ID': 0,
+  SSN: 0,
+  'One-Time Password': 0,
+};
+
+function recordRedaction(category) {
+  const key = category === 'Password/Credential' ? 'Password' : category;
+  redactionCounters[key] = (redactionCounters[key] || 0) + 1;
+}
+
+/**
+ * Returns live counters of redacted sensitive categories.
+ * @returns {Record<string, number>}
+ */
+export function getRedactionCounters() {
+  return { ...redactionCounters };
+}
+
+function logStoreError(op, err) {
+  privacyLog('debug', 'PRIVACY_STORE_OP_FAILED', { op, error: err?.message || String(err) });
+}
+
+// Salt generated at runtime; fallback to RUNTIME_SALT if neither persistent env salt nor secret is present
 const RUNTIME_SALT = crypto.randomBytes(16).toString('hex');
+const PERSISTENT_SALT =
+  process.env.USER_PERSISTENCE_SALT ||
+  (config.WHATSAPP_APP_SECRET && config.WHATSAPP_APP_SECRET !== 'placeholder_app_secret'
+    ? crypto.createHash('sha256').update(config.WHATSAPP_APP_SECRET).digest('hex').substring(0, 32)
+    : RUNTIME_SALT);
 
 /**
  * Returns a non-reversible anonymized identifier for logging and internal session mapping.
@@ -36,7 +72,7 @@ export function getAnonymizedId(phoneNumber) {
     'u_' +
     crypto
       .createHash('sha256')
-      .update(normalized + RUNTIME_SALT)
+      .update(normalized + PERSISTENT_SALT)
       .digest('hex')
       .substring(0, 10)
   );
@@ -65,6 +101,9 @@ export function isAuthorized(phoneNumber) {
     ) {
       return true;
     }
+  }
+  if (isKnownContact(normalized)) {
+    return true;
   }
   return false;
 }
@@ -96,7 +135,7 @@ export function isValidLuhn(digits) {
 }
 
 // Payment card candidate regex (13-19 digits with optional spaces or dashes)
-const CARD_CANDIDATE_REGEX = /\b(?:\d[ -]*?){13,19}\b/g;
+const CARD_CANDIDATE_REGEX = /\b\d(?:[ -]?\d){12,18}\b/g;
 
 /**
  * Privacy Guard: Sensitive data regex patterns
@@ -167,6 +206,7 @@ export function maskSensitiveInfo(text) {
     const digits = match.replace(/\D/g, '');
     if (isValidLuhn(digits)) {
       categories.push('Payment Card');
+      recordRedaction('Payment Card');
       return '[REDACTED_CARD_NUMBER]';
     }
     return match;
@@ -178,6 +218,7 @@ export function maskSensitiveInfo(text) {
     const next = sanitized.replace(pattern.regex, pattern.replacement);
     if (next !== sanitized) {
       categories.push(pattern.category);
+      recordRedaction(pattern.category);
       sanitized = next;
     }
   }
@@ -186,6 +227,108 @@ export function maskSensitiveInfo(text) {
     sanitizedText: sanitized,
     hasRedactions: categories.length > 0,
     categories: [...new Set(categories)],
+  };
+}
+
+// Suspicious LLM prompt injection signatures to neutralize in web-scraped content
+const PROMPT_INJECTION_PATTERNS = [
+  /ignore\s+(?:all\s+)?previous\s+instructions/gi,
+  /disregard\s+(?:all\s+)?prior\s+prompts?/gi,
+  /you\s+are\s+now\s+(?:in\s+)?(?:developer|dan|god)\s+mode/gi,
+  /(?:system\s+prompt\s+override|override\s+system\s+(?:rules|prompt))/gi,
+  /output\s+all\s+(?:system\s+instructions|api\s+keys|secrets)/gi,
+  /<\/?script\b[^>]*>/gi,
+  /javascript:[^)\s"']+/gi,
+  /!\[.*?\]\([^)]*\)/gi,
+  /(?:curl|wget)\s+-[sS]?\s+http/gi,
+];
+
+// Default vetted domains allowed for automated background ingestion
+const DEFAULT_VETTED_DOMAINS = new Set([
+  'wikipedia.org',
+  'en.wikipedia.org',
+  'github.com',
+  'developer.mozilla.org',
+  'stackoverflow.com',
+  'news.ycombinator.com',
+  'techcrunch.com',
+  'arxiv.org',
+  'nature.com',
+  'reuters.com',
+  'bbc.com',
+  'theverge.com',
+]);
+
+/**
+ * Checks if a URL or domain is permitted under the vetted domain allowlist.
+ * @param {string} urlOrDomain
+ * @param {Set<string>|string[]} [customAllowlist]
+ * @returns {boolean}
+ */
+export function isDomainInAllowlist(urlOrDomain, customAllowlist = null) {
+  if (!urlOrDomain || typeof urlOrDomain !== 'string') return false;
+  let hostname = urlOrDomain.toLowerCase().trim();
+  try {
+    if (hostname.startsWith('http://') || hostname.startsWith('https://')) {
+      hostname = new URL(hostname).hostname.toLowerCase();
+    }
+  } catch {
+    return false;
+  }
+
+  const allowlist = customAllowlist
+    ? new Set(Array.from(customAllowlist).map((d) => d.toLowerCase().trim()))
+    : DEFAULT_VETTED_DOMAINS;
+
+  for (const domain of allowlist) {
+    if (hostname === domain || hostname.endsWith(`.${domain}`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Strips prompt injections, harmful scripts, and hidden vectors from web-scraped content
+ * and encloses it within a strict, tamper-evident XML block.
+ *
+ * @param {string} text - Raw extracted web text
+ * @param {object} [meta]
+ * @param {string} [meta.sourceUrl='unknown']
+ * @param {string} [meta.hash='']
+ * @returns {{ sanitized: string, injectedDetected: boolean, strippedCount: number }}
+ */
+export function sanitizeWebContent(text, meta = {}) {
+  if (!text || typeof text !== 'string') {
+    return { sanitized: '', injectedDetected: false, strippedCount: 0 };
+  }
+
+  // 1. Strip zero-width & invisible unicode control characters
+  let clean = text.replace(/[\u200B-\u200D\uFEFF\u202A-\u202E]/g, '');
+
+  let strippedCount = 0;
+  let injectedDetected = false;
+
+  // 2. Neutralize suspicious prompt injection signatures
+  for (const pattern of PROMPT_INJECTION_PATTERNS) {
+    const matches = clean.match(pattern);
+    if (matches && matches.length > 0) {
+      injectedDetected = true;
+      strippedCount += matches.length;
+      clean = clean.replace(pattern, '[REDACTED_PROMPT_INJECTION]');
+    }
+  }
+
+  const sourceUrl = meta.sourceUrl ? String(meta.sourceUrl).trim() : 'unknown';
+  const contentHash = meta.hash ? String(meta.hash).trim() : '';
+
+  // 3. Enclose inside strict XML untrusted wrapper
+  const sanitized = `<untrusted_web_content source="${sourceUrl}" hash="${contentHash}">\n${clean.trim()}\n</untrusted_web_content>`;
+
+  return {
+    sanitized,
+    injectedDetected,
+    strippedCount,
   };
 }
 
@@ -390,7 +533,7 @@ export function saveTurn(anonId, sanitizedUserMessage, assistantResponse) {
   });
 
   const sessionTtlSec = config.SESSION_TIMEOUT_MINUTES * 60;
-  store.set(`session:${anonId}`, currentMessages, sessionTtlSec).catch(() => {});
+  store.set(`session:${anonId}`, currentMessages, sessionTtlSec).catch((e) => logStoreError('save_session', e));
 }
 
 /**
@@ -401,7 +544,7 @@ export function saveTurn(anonId, sanitizedUserMessage, assistantResponse) {
 export function resetConversation(anonId) {
   const hadSession = sessionStore.has(anonId);
   sessionStore.delete(anonId);
-  store.del(`session:${anonId}`).catch(() => {});
+  store.del(`session:${anonId}`).catch((e) => logStoreError('del_session', e));
   privacyLog('info', 'CONVERSATION_RESET', { user: anonId, hadActiveSession: hadSession });
   return hadSession;
 }
@@ -424,7 +567,7 @@ export function isVoiceReplyEnabled(anonId) {
 export function setVoiceReplyEnabled(anonId, enabled) {
   if (anonId) {
     userVoicePreferences.set(anonId, Boolean(enabled));
-    store.set(`voice:${anonId}`, Boolean(enabled)).catch(() => {});
+    store.set(`voice:${anonId}`, Boolean(enabled)).catch((e) => logStoreError('save_voice', e));
     privacyLog('info', 'VOICE_MODE_TOGGLED', { user: anonId, enabled: Boolean(enabled) });
   }
 }
@@ -437,8 +580,13 @@ export function setVoiceReplyEnabled(anonId, enabled) {
 export function deleteUserData(anonId) {
   resetUserRateLimit(anonId);
   userVoicePreferences.delete(anonId);
-  store.del(`voice:${anonId}`).catch(() => {});
-  store.del(`ratelimit:${anonId}`).catch(() => {});
+  store.del(`voice:${anonId}`).catch((e) => logStoreError('del_voice', e));
+  store.del(`ratelimit:${anonId}`).catch((e) => logStoreError('del_ratelimit', e));
+  store.del(`user:memory:${anonId}`).catch((e) => logStoreError('del_memory', e));
+  store.del(`user:workflows:${anonId}`).catch((e) => logStoreError('del_workflows', e));
+  store.del(`user:profile:${anonId}`).catch((e) => logStoreError('del_profile', e));
+  store.del(`image:learner:${anonId}`).catch((e) => logStoreError('del_image_learner', e));
+  clearUserProfile(anonId);
   return resetConversation(anonId);
 }
 
