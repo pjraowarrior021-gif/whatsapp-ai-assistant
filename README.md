@@ -30,12 +30,12 @@ Designed for zero cloud costs (**₹0 budget**), zero database maintenance, stri
 <summary><b>Dashboard highlights</b></summary>
 <br />
 
-| Area | What you get |
-| :-- | :-- |
-| **System Overview** | Real-time uptime, active model, pending queue, background jobs, and RAM footprint |
-| **System Vitals & Guards** | Zero-disk storage enforcement, PII & Luhn redaction engine, webhook signature verification, active sessions |
-| **Quick Actions** | Learn a fact, index a document, trigger a job, or switch models |
-| **Group Administrator** (opt-in) | Per-group switches, memory, activity, moderation cases, approvals, and audit trail |
+| Area                             | What you get                                                                                                |
+| :------------------------------- | :---------------------------------------------------------------------------------------------------------- |
+| **System Overview**              | Real-time uptime, active model, pending queue, background jobs, and RAM footprint                           |
+| **System Vitals & Guards**       | Zero-disk storage enforcement, PII & Luhn redaction engine, webhook signature verification, active sessions |
+| **Quick Actions**                | Learn a fact, index a document, trigger a job, or switch models                                             |
+| **Group Administrator** (opt-in) | Per-group switches, memory, activity, moderation cases, approvals, and audit trail                          |
 
 Serve the dashboard locally with `npm start` and open `http://localhost:3000/dashboard`.
 
@@ -47,7 +47,7 @@ Serve the dashboard locally with `npm start` and open `http://localhost:3000/das
 
 - [Mission Control Dashboard](#-mission-control-dashboard)
 - [Key Features](#-key-features)
-- [Autonomous Group Administrator](#-autonomous-group-administrator)
+- [Autonomous Group Administrator](#-autonomous-group-administrator-opt-in)
 - [Architecture & Data Flow](#-architecture--data-flow)
 - [Privacy & Encryption Disclosure](#-privacy--encryption-disclosure)
 - [Prerequisites for Windows 10](#-prerequisites-for-windows-10)
