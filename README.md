@@ -1,13 +1,51 @@
-# 🤖 WhatsApp Group Manager Bot & AI Assistant (Google Gemini)
+<div align="center">
 
-A high-performance, privacy-focused WhatsApp group manager bot and personal AI assistant that connects WhatsApp directly to **Google Gemini** using the **Autonomous Group Administrator (Baileys)** and official **WhatsApp Cloud API** with **Node.js (Express)**.
+<img src="docs/images/banner.png" alt="WhatsApp Group Manager Bot & AI Assistant powered by Google Gemini" width="100%" />
+
+# WhatsApp Group Manager Bot & AI Assistant
+
+**A privacy-focused WhatsApp group manager and personal AI assistant** that connects WhatsApp directly to **Google Gemini** using the **Autonomous Group Administrator (Baileys)** and the official **WhatsApp Cloud API**, built on **Node.js (Express)**.
 
 Designed for zero cloud costs (**₹0 budget**), zero database maintenance, strict privacy safeguards, and 24/7 cloud readiness.
+
+[![Node.js](https://img.shields.io/badge/Node.js-20%2B-339933?style=for-the-badge&logo=nodedotjs&logoColor=white)](package.json)
+[![Google Gemini](https://img.shields.io/badge/Google_Gemini-AI-4285F4?style=for-the-badge&logo=googlegemini&logoColor=white)](https://ai.google.dev/)
+[![WhatsApp Cloud API](https://img.shields.io/badge/WhatsApp_Cloud_API-v21.0-25D366?style=for-the-badge&logo=whatsapp&logoColor=white)](https://developers.facebook.com/docs/whatsapp/cloud-api)
+[![Express](https://img.shields.io/badge/Express-Server-000000?style=for-the-badge&logo=express&logoColor=white)](https://expressjs.com/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow?style=for-the-badge)](LICENSE)
+
+[Quick Start](#-quick-start-guide) · [Chat Commands](#-whatsapp-chat-commands) · [Group Administrator](#-autonomous-group-administrator-opt-in) · [Privacy](#-privacy--encryption-disclosure) · [Group Admin Docs](docs/GROUP-ADMIN.md)
+
+</div>
+
+---
+
+## 🖥️ Mission Control Dashboard
+
+<a href="docs/images/dashboard.png"><img src="docs/images/dashboard.png" alt="Mission Control dashboard: System Overview with uptime, active model, queue, background jobs and RAM footprint cards, System Vitals & Guards, Quick Actions and sidebar navigation" width="100%" /></a>
+
+<p align="center"><sub><b>Mission Control</b> — live telemetry, queue analytics, privacy guards, semantic memory, knowledge base, multi-agent swarm, model router, security &amp; audit, and the opt-in Group Administrator.</sub></p>
+
+<details>
+<summary><b>Dashboard highlights</b></summary>
+<br />
+
+| Area | What you get |
+| :-- | :-- |
+| **System Overview** | Real-time uptime, active model, pending queue, background jobs, and RAM footprint |
+| **System Vitals & Guards** | Zero-disk storage enforcement, PII & Luhn redaction engine, webhook signature verification, active sessions |
+| **Quick Actions** | Learn a fact, index a document, trigger a job, or switch models |
+| **Group Administrator** (opt-in) | Per-group switches, memory, activity, moderation cases, approvals, and audit trail |
+
+Serve the dashboard locally with `npm start` and open `http://localhost:3000/dashboard`.
+
+</details>
 
 ---
 
 ## 📑 Table of Contents
 
+- [Mission Control Dashboard](#-mission-control-dashboard)
 - [Key Features](#-key-features)
 - [Autonomous Group Administrator](#-autonomous-group-administrator)
 - [Architecture & Data Flow](#-architecture--data-flow)
