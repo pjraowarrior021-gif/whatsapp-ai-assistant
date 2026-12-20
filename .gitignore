@@ -14,6 +14,7 @@ package-lock.json.bak
 logs/
 *.log
 npm-debug.log*
+out/
 yarn-debug.log*
 yarn-error.log*
 pnpm-debug.log*
